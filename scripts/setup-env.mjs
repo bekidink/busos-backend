@@ -18,10 +18,21 @@ const publicKeyB64 = Buffer.from(publicKey).toString('base64');
 const privateKeyB64 = Buffer.from(privateKey).toString('base64');
 
 // Only services that call another service internally need a client secret.
-const CALLER_SERVICES = ['scheduling', 'finance'];
+const CALLER_SERVICES = ['scheduling', 'inventory', 'booking', 'sales', 'finance'];
 const serviceSecrets = Object.fromEntries(CALLER_SERVICES.map((name) => [name, randomBytes(32).toString('base64url')]));
 
-const services = ['identity', 'fleet', 'network', 'scheduling', 'finance', 'notification'];
+const services = [
+  'identity',
+  'fleet',
+  'network',
+  'scheduling',
+  'inventory',
+  'booking',
+  'payment',
+  'sales',
+  'finance',
+  'notification',
+];
 
 function writeEnvFor(dir, transform) {
   const envPath = join(dir, '.env');

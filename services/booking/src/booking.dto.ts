@@ -34,6 +34,10 @@ export class HoldSeatsDto {
   @IsOptional()
   @IsString()
   brokerId?: string;
+
+  @IsOptional()
+  @IsString()
+  agentId?: string;
 }
 
 const PAYMENT_METHODS = ['CASH', 'TELEBIRR', 'CARD'] as const;

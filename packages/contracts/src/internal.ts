@@ -46,6 +46,61 @@ export interface InternalCrewMember {
   expiredDocumentTypes: string[];
 }
 
+/** What Booking needs to validate a hold/confirm against the trip's current state. */
+export interface InternalTripSummary {
+  id: string;
+  tenantId: string;
+  status: 'SCHEDULED' | 'BOARDING' | 'DEPARTED' | 'COMPLETED' | 'CANCELLED';
+  basePriceCents: number;
+  currency: string;
+}
+
+/** What inventory needs to lazily mirror a trip's seats and resolve stop-id -> sequence. */
+export interface InternalTripSeatSnapshot {
+  tripId: string;
+  tenantId: string;
+  tripStops: { stopId: string; sequence: number }[];
+  seats: InternalSeat[];
+}
+
+/** What sales-channels needs to compute a broker/agent's commission ledger for a period. */
+export interface InternalBookingSummary {
+  id: string;
+  pnr: string;
+  totalAmountCents: number;
+  createdAt: string;
+}
+
+export interface InternalSeatBooking {
+  id: string;
+  tripId: string;
+  seatId: string;
+  seatNumber: string;
+  fromStopSequence: number;
+  toStopSequence: number;
+  status: 'HELD' | 'CONFIRMED' | 'CANCELLED';
+  holdExpiresAt: string | null;
+  bookingId: string | null;
+}
+
+export interface InternalHoldResult {
+  seatBookings: InternalSeatBooking[];
+  holdExpiresAt: string;
+}
+
+export interface InternalPayment {
+  id: string;
+  tenantId: string;
+  bookingId: string;
+  tripId: string;
+  branchId: string | null;
+  amountCents: number;
+  method: 'CASH' | 'TELEBIRR' | 'CARD';
+  status: 'PENDING' | 'CAPTURED' | 'FAILED' | 'REFUNDED';
+  reference: string | null;
+  capturedAt: string | null;
+}
+
 export interface InternalPaymentRecord {
   bookingId: string;
   branchId: string | null;

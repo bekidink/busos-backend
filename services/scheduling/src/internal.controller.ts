@@ -1,24 +1,23 @@
-import { Controller, Get, Query } from '@nestjs/common';
+import { Controller, Get, Param, Query } from '@nestjs/common';
 import { ApiExcludeController } from '@nestjs/swagger';
 import { Internal } from '@busos/common';
 
-import { BookingService } from './booking.service.js';
+import { SchedulingService } from './scheduling.service.js';
 
 @ApiExcludeController()
 @Controller('internal')
 export class InternalController {
-  constructor(private readonly bookingService: BookingService) {}
+  constructor(private readonly schedulingService: SchedulingService) {}
 
-  @Internal('finance')
-  @Get('payments')
-  listPayments(
-    @Query('tenantId') tenantId: string,
-    @Query('branchId') branchId?: string,
-    @Query('tripId') tripId?: string,
-    @Query('from') from?: string,
-    @Query('to') to?: string,
-    @Query('method') method?: string,
-  ) {
-    return this.bookingService.listPaymentsForReconciliation(tenantId, { branchId, tripId, from, to, method });
+  @Internal('booking')
+  @Get('trips/:tripId')
+  getTripSummary(@Param('tripId') tripId: string, @Query('tenantId') tenantId: string) {
+    return this.schedulingService.getTripSummary(tenantId, tripId);
+  }
+
+  @Internal('inventory', 'booking')
+  @Get('trips/:tripId/seat-snapshot')
+  getSeatSnapshot(@Param('tripId') tripId: string, @Query('tenantId') tenantId: string) {
+    return this.schedulingService.getSeatSnapshot(tenantId, tripId);
   }
 }

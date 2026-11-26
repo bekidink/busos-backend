@@ -1,0 +1,59 @@
+// Payment Service - payment intents/attempts and refunds only, "no other
+// domain logic" (PRD 18.1). No real payment gateway is wired up yet: CASH
+// and TELEBIRR/CARD-with-reference are captured immediately on creation,
+// the same simplification the original monolith made, just now isolated
+// behind its own service boundary so a real Telebirr/webhook integration
+// can be dropped in later without Booking's saga changing shape.
+
+generator client {
+  provider            = "prisma-client"
+  output              = "../src/generated/prisma"
+  moduleFormat        = "esm"
+  importFileExtension = "js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum PaymentMethod {
+  CASH
+  TELEBIRR
+  CARD
+
+  @@map("payment_method")
+}
+
+enum PaymentStatus {
+  PENDING
+  CAPTURED
+  FAILED
+  REFUNDED
+
+  @@map("payment_status")
+}
+
+model Payment {
+  id       String  @id @default(uuid()) @db.Uuid
+  tenantId String  @map("tenant_id") @db.Uuid
+  /// Opaque reference to the Booking service's own Booking.id (no cross-database foreign key).
+  bookingId String @map("booking_id") @db.Uuid
+  /// Denormalized from Booking at creation time, so finance can filter settlement queries by trip
+  /// without Payment needing to know anything about trips, routes or schedules.
+  tripId    String @map("trip_id") @db.Uuid
+  branchId  String? @map("branch_id") @db.Uuid
+
+  amountCents Int           @map("amount_cents")
+  method      PaymentMethod
+  status      PaymentStatus @default(PENDING)
+  reference   String?
+  capturedAt  DateTime?     @map("captured_at") @db.Timestamptz(3)
+  refundedAt  DateTime?     @map("refunded_at") @db.Timestamptz(3)
+  refundReason String?      @map("refund_reason")
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@index([tenantId, tripId])
+  @@index([tenantId, branchId, capturedAt])
+  @@map("payments")
+}

@@ -1,0 +1,54 @@
+// Sales channels Service - agents and brokers/resellers (PRD 7.4, OP-9), each
+// with a commission rate. Distinct from fleet/crew: these are sellers, not
+// staff who operate vehicles. Booking/Payment reference brokerId/agentId as
+// opaque strings; commission ledgers are computed from Booking's own data
+// via an internal call, the same read-only-reconciliation pattern finance
+// uses against payment and scheduling.
+
+generator client {
+  provider            = "prisma-client"
+  output              = "../src/generated/prisma"
+  moduleFormat        = "esm"
+  importFileExtension = "js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+model Broker {
+  id       String @id @default(uuid()) @db.Uuid
+  tenantId String @map("tenant_id") @db.Uuid
+
+  name          String
+  phone         String?
+  commissionBps Int     @default(0) @map("commission_bps") // basis points, e.g. 500 = 5%
+  active        Boolean @default(true)
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@map("brokers")
+}
+
+enum AgentType {
+  STAFF
+  INDEPENDENT
+
+  @@map("agent_type")
+}
+
+model Agent {
+  id       String @id @default(uuid()) @db.Uuid
+  tenantId String @map("tenant_id") @db.Uuid
+
+  name          String
+  phone         String?
+  type          AgentType @default(STAFF)
+  commissionBps Int       @default(0) @map("commission_bps")
+  salesLimit    Int?      @map("sales_limit_cents")
+  active        Boolean   @default(true)
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@map("agents")
+}

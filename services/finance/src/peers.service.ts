@@ -16,11 +16,11 @@ export class PeersService {
     const params = new URLSearchParams({ tenantId, from: filters.from, to: filters.to });
     if (filters.branchId) params.set('branchId', filters.branchId);
     if (filters.method) params.set('method', filters.method);
-    return this.client.get<InternalPaymentRecord[]>(`${env.SCHEDULING_URL}/api/v1/internal/payments?${params}`);
+    return this.client.get<InternalPaymentRecord[]>(`${env.PAYMENT_URL}/api/v1/internal/payments?${params}`);
   }
 
   listPaymentsForTrip(tenantId: string, tripId: string): Promise<InternalPaymentRecord[]> {
     const params = new URLSearchParams({ tenantId, tripId });
-    return this.client.get<InternalPaymentRecord[]>(`${env.SCHEDULING_URL}/api/v1/internal/payments?${params}`);
+    return this.client.get<InternalPaymentRecord[]>(`${env.PAYMENT_URL}/api/v1/internal/payments?${params}`);
   }
 }

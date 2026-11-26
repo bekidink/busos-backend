@@ -116,15 +116,6 @@ export class SchedulingService {
         })),
       });
 
-      await tx.seatLock.createMany({
-        data: vehicle.seatMap.seats.map((seat) => ({
-          tripId: trip.id,
-          seatId: seat.id,
-          seatNumber: seat.seatNumber,
-          type: seat.type,
-        })),
-      });
-
       return trip;
     });
   }
@@ -146,10 +137,33 @@ export class SchedulingService {
   async getTrip(tenantId: string, tripId: string) {
     const trip = await this.prisma.trip.findFirst({
       where: { id: tripId, tenantId },
-      include: { tripStops: { orderBy: { sequence: 'asc' } }, seatLocks: true },
+      include: { tripStops: { orderBy: { sequence: 'asc' } } },
     });
     if (!trip) throw notFound('Trip');
     return withEthiopianDate(trip);
+  }
+
+  /** Internal, read-only summary for Booking to validate a hold/confirm against the trip's current state. */
+  async getTripSummary(tenantId: string, tripId: string) {
+    const trip = await this.prisma.trip.findFirst({ where: { id: tripId, tenantId } });
+    if (!trip) throw notFound('Trip');
+    return { id: trip.id, tenantId: trip.tenantId, status: trip.status, basePriceCents: trip.basePriceCents, currency: trip.currency };
+  }
+
+  /** Internal, read-only shape for Inventory to lazily mirror a trip's seats and stop sequence. */
+  async getSeatSnapshot(tenantId: string, tripId: string) {
+    const trip = await this.prisma.trip.findFirst({
+      where: { id: tripId, tenantId },
+      include: { tripStops: { orderBy: { sequence: 'asc' } } },
+    });
+    if (!trip) throw notFound('Trip');
+    const vehicle = await this.peers.getVehicle(tenantId, trip.vehicleId);
+    return {
+      tripId: trip.id,
+      tenantId: trip.tenantId,
+      tripStops: trip.tripStops.map((s) => ({ stopId: s.stopId, sequence: s.sequence })),
+      seats: vehicle.seatMap.seats,
+    };
   }
 
   /** Dispatch: assigns the driver and/or conductor for a trip, after confirming each exists in fleet. */

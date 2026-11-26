@@ -11,16 +11,6 @@ import { CancelBookingDto, ConfirmBookingDto, HoldSeatsDto } from './booking.dto
 export class BookingController {
   constructor(private readonly bookingService: BookingService) {}
 
-  @Get('trips/:tripId/availability')
-  getAvailability(
-    @CurrentTenantId() tenantId: string,
-    @Param('tripId') tripId: string,
-    @Query('fromStopId') fromStopId: string,
-    @Query('toStopId') toStopId: string,
-  ) {
-    return this.bookingService.getAvailability(tenantId, tripId, fromStopId, toStopId);
-  }
-
   @Roles('OWNER', 'ADMIN', 'CASHIER', 'CONDUCTOR')
   @Post('trips/:tripId/seat-holds')
   holdSeats(
@@ -49,7 +39,7 @@ export class BookingController {
     @Param('bookingId') bookingId: string,
     @Body() dto: CancelBookingDto,
   ) {
-    return this.bookingService.cancelBooking(tenantId, bookingId, dto.reason);
+    return this.bookingService.cancelBooking(tenantId, bookingId, dto);
   }
 
   @Get('bookings/:bookingId')
@@ -70,8 +60,8 @@ export class BookingController {
 
   @Roles('OWNER', 'ADMIN', 'CONDUCTOR')
   @Post('trips/:tripId/manifest/:ticketId/board')
-  boardTicket(@CurrentTenantId() tenantId: string, @Param('tripId') tripId: string, @Param('ticketId') ticketId: string) {
-    return this.bookingService.boardTicket(tenantId, tripId, ticketId);
+  boardTicket(@CurrentTenantId() tenantId: string, @Param('ticketId') ticketId: string) {
+    return this.bookingService.boardTicket(tenantId, ticketId);
   }
 
   @Get('trips/:tripId/occupancy')

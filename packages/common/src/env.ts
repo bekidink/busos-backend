@@ -44,6 +44,10 @@ export const internalCallsEnvSchema = z.object({
   FLEET_URL: z.string().optional(),
   NETWORK_URL: z.string().optional(),
   SCHEDULING_URL: z.string().optional(),
+  INVENTORY_URL: z.string().optional(),
+  BOOKING_URL: z.string().optional(),
+  PAYMENT_URL: z.string().optional(),
+  SALES_URL: z.string().optional(),
   FINANCE_URL: z.string().optional(),
   NOTIFICATION_URL: z.string().optional(),
 });
@@ -57,6 +61,10 @@ export const internalModuleOptions = (env: InternalCallsEnv) => ({
   fleetUrl: env.FLEET_URL,
   networkUrl: env.NETWORK_URL,
   schedulingUrl: env.SCHEDULING_URL,
+  inventoryUrl: env.INVENTORY_URL,
+  bookingUrl: env.BOOKING_URL,
+  paymentUrl: env.PAYMENT_URL,
+  salesUrl: env.SALES_URL,
   financeUrl: env.FINANCE_URL,
   notificationUrl: env.NOTIFICATION_URL,
 });

@@ -9,6 +9,7 @@ import {
 import type { Response } from 'express';
 
 import { currentCorrelationId } from './context.js';
+import { InternalCallError } from './internal/internal-client.js';
 
 /** Domain error with a stable machine-readable `code` clients can branch on. */
 export class AppError extends HttpException {
@@ -23,6 +24,26 @@ export const forbidden = (message = 'You do not have permission to perform this 
 export const conflict = (code: string, message: string) => new AppError(HttpStatus.CONFLICT, code, message);
 export const badRequest = (code: string, message: string, details?: unknown) =>
   new AppError(HttpStatus.BAD_REQUEST, code, message, details);
+
+/**
+ * Propagates a 4xx from an internal service-to-service call as the same
+ * AppError here, so the original client sees the real status (e.g. the 409
+ * a seat-hold conflict produces) instead of a generic 500. A 5xx or network
+ * failure is rethrown unchanged — that's a genuine upstream outage, not a
+ * validation result to pass through.
+ */
+export function rethrowInternalError(error: unknown): never {
+  if (error instanceof InternalCallError && error.status >= 400 && error.status < 500) {
+    const body = error.body as { error?: { code?: string; message?: string; details?: unknown } } | null;
+    throw new AppError(
+      error.status,
+      body?.error?.code ?? 'upstream_rejected',
+      body?.error?.message ?? 'The request was rejected upstream.',
+      body?.error?.details,
+    );
+  }
+  throw error;
+}
 
 const DEFAULT_CODES: Record<number, string> = {
   400: 'bad_request',

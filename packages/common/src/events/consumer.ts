@@ -73,7 +73,7 @@ export class StreamConsumer {
   }
 
   private async handle(id: string, fields: string[]) {
-    const raw = fields[fields.indexOf('envelope') + 1];
+    const raw = fields[fields.indexOf('envelope') + 1] ?? '{}';
     const event = JSON.parse(raw) as EventEnvelope;
     try {
       const already = await this.db.processedEvent.findUnique({ where: { eventId: event.eventId } });

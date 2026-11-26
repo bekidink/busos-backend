@@ -1,8 +1,9 @@
-// Scheduling Service - trips, the seat-inventory/booking engine, tickets and
-// payments. Booking lives here (not a separate service) because confirming a
-// booking must atomically update SeatBooking + Ticket + Payment rows in one
-// transaction; splitting it across services would need a distributed
-// transaction for no real benefit, since these are the same aggregate.
+// Scheduling Service (Network-and-trips, with Dispatch co-deployed per PRD
+// 18.4 step 2) - schedules, trips and their stop timings, plus crew
+// assignment. Booking, seat inventory, payments and tickets each live in
+// their own services now (Inventory/Booking/Payment) - this service only
+// ever answers "does this trip exist and what does it look like", never
+// touches seat or money state.
 
 generator client {
   provider            = "prisma-client"
@@ -15,8 +16,8 @@ datasource db {
   provider = "postgresql"
 }
 
-/// Transactional outbox: committed in the same transaction as the booking
-/// state change it describes, then relayed to the event stream.
+/// Transactional outbox: committed in the same transaction as the trip
+/// status change it describes, then relayed to the event stream.
 model OutboxEvent {
   id          String    @id @db.Uuid
   eventType   String    @map("event_type")
@@ -32,18 +33,18 @@ model OutboxEvent {
 
 /// A recurring template; Trip is the dated instance generated from it (or created ad hoc).
 model Schedule {
-  id       String @id @default(uuid()) @db.Uuid
-  tenantId String @map("tenant_id") @db.Uuid
-  routeId  String @map("route_id") @db.Uuid
+  id        String  @id @default(uuid()) @db.Uuid
+  tenantId  String  @map("tenant_id") @db.Uuid
+  routeId   String  @map("route_id") @db.Uuid
   vehicleId String? @map("vehicle_id") @db.Uuid
 
-  departureTime  String   @map("departure_time") // "HH:mm" local to tenant timezone
-  daysOfWeek     Int[]    @map("days_of_week") // 0=Sunday .. 6=Saturday
-  basePriceCents Int      @map("base_price_cents")
-  currency       String   @default("ETB")
-  effectiveFrom  DateTime @map("effective_from") @db.Timestamptz(3)
+  departureTime  String    @map("departure_time") // "HH:mm" local to tenant timezone
+  daysOfWeek     Int[]     @map("days_of_week") // 0=Sunday .. 6=Saturday
+  basePriceCents Int       @map("base_price_cents")
+  currency       String    @default("ETB")
+  effectiveFrom  DateTime  @map("effective_from") @db.Timestamptz(3)
   effectiveTo    DateTime? @map("effective_to") @db.Timestamptz(3)
-  active         Boolean  @default(true)
+  active         Boolean   @default(true)
 
   trips Trip[]
 
@@ -76,13 +77,10 @@ model Trip {
   basePriceCents Int        @map("base_price_cents")
   currency       String     @default("ETB")
 
-  driverId     String? @map("driver_id") @db.Uuid
-  conductorId  String? @map("conductor_id") @db.Uuid
+  driverId    String? @map("driver_id") @db.Uuid
+  conductorId String? @map("conductor_id") @db.Uuid
 
-  tripStops    TripStop[]
-  seatLocks    SeatLock[]
-  seatBookings SeatBooking[]
-  bookings     Booking[]
+  tripStops TripStop[]
 
   createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
   updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
@@ -91,7 +89,7 @@ model Trip {
   @@map("trips")
 }
 
-/// Snapshot of the route's stops for this specific trip date — decoupled from
+/// Snapshot of the route's stops for this specific trip date - decoupled from
 /// the network service's own Route/RouteStop so a later route edit never
 /// changes history. Fetched from the network service once, at trip creation.
 model TripStop {
@@ -106,182 +104,4 @@ model TripStop {
 
   @@unique([tripId, sequence])
   @@map("trip_stops")
-}
-
-enum SeatType {
-  STANDARD
-  VIP
-
-  @@map("seat_type")
-}
-
-/// One row per (trip, seat) — exists purely so a booking transaction can
-/// `SELECT ... FOR UPDATE` a single narrow row before checking for
-/// overlapping `SeatBooking` segment ranges on that seat, instead of locking
-/// the whole trip. This is what makes concurrent holds for non-overlapping
-/// segments of the same seat race-safe. Seeded from the fleet service's seat
-/// map once, at trip creation.
-model SeatLock {
-  id         String   @id @default(uuid()) @db.Uuid
-  tripId     String   @map("trip_id") @db.Uuid
-  trip       Trip     @relation(fields: [tripId], references: [id], onDelete: Cascade)
-  seatId     String   @map("seat_id") @db.Uuid
-  seatNumber String   @map("seat_number")
-  type       SeatType @default(STANDARD)
-
-  @@unique([tripId, seatId])
-  @@map("seat_locks")
-}
-
-enum SeatBookingStatus {
-  HELD
-  CONFIRMED
-  CANCELLED
-
-  @@map("seat_booking_status")
-}
-
-/// A seat's occupancy for a segment range [fromStopSequence, toStopSequence)
-/// of a trip. Two rows for the same (trip, seat) may coexist as long as their
-/// ranges don't overlap — that's the whole point of segment-level inventory
-/// instead of whole-trip seat locking.
-model SeatBooking {
-  id     String @id @default(uuid()) @db.Uuid
-  tripId String @map("trip_id") @db.Uuid
-  trip   Trip   @relation(fields: [tripId], references: [id], onDelete: Cascade)
-  seatId String @map("seat_id") @db.Uuid
-
-  fromStopSequence Int               @map("from_stop_sequence")
-  toStopSequence   Int               @map("to_stop_sequence")
-  status           SeatBookingStatus @default(HELD)
-  holdExpiresAt    DateTime?         @map("hold_expires_at") @db.Timestamptz(3)
-
-  bookingId String?  @map("booking_id") @db.Uuid
-  booking   Booking? @relation(fields: [bookingId], references: [id])
-  ticket    Ticket?
-
-  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
-  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
-
-  @@index([tripId, seatId, status])
-  @@map("seat_bookings")
-}
-
-enum BookingChannel {
-  COUNTER
-  ONLINE
-  AGENT
-
-  @@map("booking_channel")
-}
-
-enum BookingStatus {
-  PENDING
-  CONFIRMED
-  CANCELLED
-
-  @@map("booking_status")
-}
-
-model Booking {
-  id       String  @id @default(uuid()) @db.Uuid
-  tenantId String  @map("tenant_id") @db.Uuid
-  tripId   String  @map("trip_id") @db.Uuid
-  trip     Trip    @relation(fields: [tripId], references: [id])
-  branchId String? @map("branch_id") @db.Uuid
-
-  pnr              String         @unique
-  channel          BookingChannel
-  status           BookingStatus  @default(PENDING)
-  passengerName    String         @map("passenger_name")
-  passengerPhone   String?        @map("passenger_phone")
-  totalAmountCents Int            @map("total_amount_cents")
-  currency         String         @default("ETB")
-  createdByUserId  String?        @map("created_by_user_id") @db.Uuid
-  cancellationNote String?        @map("cancellation_note")
-  /// Set when this booking came through a registered broker/agent (MVP B: multi-channel / partner network).
-  brokerId         String?        @map("broker_id") @db.Uuid
-
-  seatBookings SeatBooking[]
-  tickets      Ticket[]
-  payments     Payment[]
-
-  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
-  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
-
-  @@map("bookings")
-}
-
-enum TicketStatus {
-  ISSUED
-  BOARDED
-  CANCELLED
-
-  @@map("ticket_status")
-}
-
-model Ticket {
-  id            String      @id @default(uuid()) @db.Uuid
-  bookingId     String      @map("booking_id") @db.Uuid
-  booking       Booking     @relation(fields: [bookingId], references: [id], onDelete: Cascade)
-  seatBookingId String      @unique @map("seat_booking_id") @db.Uuid
-  seatBooking   SeatBooking @relation(fields: [seatBookingId], references: [id])
-
-  passengerName   String       @map("passenger_name")
-  seatNumber      String       @map("seat_number")
-  fareAmountCents Int          @map("fare_amount_cents")
-  status          TicketStatus @default(ISSUED)
-
-  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
-
-  @@map("tickets")
-}
-
-enum PaymentMethod {
-  CASH
-  TELEBIRR
-  CARD
-
-  @@map("payment_method")
-}
-
-enum PaymentStatus {
-  PENDING
-  CAPTURED
-  FAILED
-  REFUNDED
-
-  @@map("payment_status")
-}
-
-model Payment {
-  id        String  @id @default(uuid()) @db.Uuid
-  bookingId String  @map("booking_id") @db.Uuid
-  booking   Booking @relation(fields: [bookingId], references: [id], onDelete: Cascade)
-
-  amountCents Int           @map("amount_cents")
-  method      PaymentMethod
-  status      PaymentStatus @default(PENDING)
-  reference   String?
-  capturedAt  DateTime?     @map("captured_at") @db.Timestamptz(3)
-
-  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
-
-  @@map("payments")
-}
-
-/// Registered brokers/agents who may sell seats on this tenant's trips
-/// (MVP B: partner network), with a flat or percentage commission.
-model Broker {
-  id       String @id @default(uuid()) @db.Uuid
-  tenantId String @map("tenant_id") @db.Uuid
-
-  name             String
-  phone            String?
-  commissionBps    Int     @default(0) @map("commission_bps") // basis points, e.g. 500 = 5%
-  active           Boolean @default(true)
-
-  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
-
-  @@map("brokers")
 }
