@@ -66,4 +66,12 @@ export class FleetController {
     if (!vehicle) throw new NotFoundException('Vehicle not found.');
     return vehicle;
   }
+
+  @Internal('scheduling')
+  @Get('internal/crew/:crewMemberId')
+  async getCrewMemberForScheduling(@Param('crewMemberId') crewMemberId: string, @Query('tenantId') tenantId: string) {
+    const crew = await this.fleetService.getCrewMemberForScheduling(tenantId, crewMemberId);
+    if (!crew) throw new NotFoundException('Crew member not found.');
+    return crew;
+  }
 }

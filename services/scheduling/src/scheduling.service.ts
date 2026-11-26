@@ -1,9 +1,9 @@
 import { Injectable } from '@nestjs/common';
-import { badRequest, emitEvent, notFound } from '@busos/common';
+import { badRequest, emitEvent, formatEthiopian, notFound } from '@busos/common';
 
 import { PrismaService } from './prisma.service.js';
 import { PeersService } from './peers.service.js';
-import type { CreateScheduleDto, CreateTripDto, GenerateTripsDto } from './scheduling.dto.js';
+import type { AssignCrewDto, CreateScheduleDto, CreateTripDto, GenerateTripsDto } from './scheduling.dto.js';
 
 type TripStatus = 'SCHEDULED' | 'BOARDING' | 'DEPARTED' | 'COMPLETED' | 'CANCELLED';
 
@@ -14,6 +14,11 @@ const TRIP_TRANSITIONS: Record<TripStatus, TripStatus[]> = {
   COMPLETED: [],
   CANCELLED: [],
 };
+
+/** Surfaces the Ethiopian calendar date alongside the Gregorian one (PRD: dual clock/calendar). */
+function withEthiopianDate<T extends { departureAt: Date }>(trip: T): T & { departureAtEthiopian: string } {
+  return { ...trip, departureAtEthiopian: formatEthiopian(trip.departureAt) };
+}
 
 @Injectable()
 export class SchedulingService {
@@ -115,7 +120,7 @@ export class SchedulingService {
     });
   }
 
-  listTrips(tenantId: string, filters: { routeId?: string; date?: string }) {
+  async listTrips(tenantId: string, filters: { routeId?: string; date?: string }) {
     const where: Record<string, unknown> = { tenantId };
     if (filters.routeId) where.routeId = filters.routeId;
     if (filters.date) {
@@ -125,7 +130,8 @@ export class SchedulingService {
       end.setDate(end.getDate() + 1);
       where.departureAt = { gte: start, lt: end };
     }
-    return this.prisma.trip.findMany({ where, orderBy: { departureAt: 'asc' } });
+    const trips = await this.prisma.trip.findMany({ where, orderBy: { departureAt: 'asc' } });
+    return trips.map(withEthiopianDate);
   }
 
   async getTrip(tenantId: string, tripId: string) {
@@ -134,7 +140,32 @@ export class SchedulingService {
       include: { tripStops: { orderBy: { sequence: 'asc' } }, seatLocks: true },
     });
     if (!trip) throw notFound('Trip');
-    return trip;
+    return withEthiopianDate(trip);
+  }
+
+  /** Dispatch: assigns the driver and/or conductor for a trip, after confirming each exists in fleet. */
+  async assignCrew(tenantId: string, tripId: string, dto: AssignCrewDto) {
+    const trip = await this.prisma.trip.findFirst({ where: { id: tripId, tenantId } });
+    if (!trip) throw notFound('Trip');
+    if (!dto.driverId && !dto.conductorId) {
+      throw badRequest('crew_required', 'Provide at least a driverId or a conductorId.');
+    }
+
+    if (dto.driverId) {
+      const driver = await this.peers.getCrewMember(tenantId, dto.driverId);
+      if (driver.role !== 'DRIVER') throw badRequest('wrong_role', 'That crew member is not registered as a driver.');
+      if (driver.status !== 'ACTIVE') throw badRequest('crew_inactive', 'That driver is suspended.');
+    }
+    if (dto.conductorId) {
+      const conductor = await this.peers.getCrewMember(tenantId, dto.conductorId);
+      if (conductor.role !== 'CONDUCTOR') throw badRequest('wrong_role', 'That crew member is not registered as a conductor.');
+      if (conductor.status !== 'ACTIVE') throw badRequest('crew_inactive', 'That conductor is suspended.');
+    }
+
+    return this.prisma.trip.update({
+      where: { id: tripId },
+      data: { driverId: dto.driverId, conductorId: dto.conductorId },
+    });
   }
 
   async updateStatus(tenantId: string, tripId: string, status: TripStatus) {

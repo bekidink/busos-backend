@@ -68,3 +68,27 @@ export class UpdateTripStatusDto {
   @IsIn(TRIP_UPDATE_STATUSES)
   status!: (typeof TRIP_UPDATE_STATUSES)[number];
 }
+
+export class AssignCrewDto {
+  @IsOptional()
+  @IsString()
+  driverId?: string;
+
+  @IsOptional()
+  @IsString()
+  conductorId?: string;
+}
+
+export class CreateBrokerDto {
+  @IsString()
+  name!: string;
+
+  @IsOptional()
+  @IsString()
+  phone?: string;
+
+  @IsInt()
+  @Min(0)
+  @Max(10_000)
+  commissionBps!: number;
+}

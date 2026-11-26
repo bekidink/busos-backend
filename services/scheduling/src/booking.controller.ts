@@ -61,4 +61,21 @@ export class BookingController {
   listBookings(@CurrentTenantId() tenantId: string, @Query('tripId') tripId?: string, @Query('pnr') pnr?: string) {
     return this.bookingService.listBookings(tenantId, { tripId, pnr });
   }
+
+  @Roles('OWNER', 'ADMIN', 'DISPATCHER', 'CONDUCTOR')
+  @Get('trips/:tripId/manifest')
+  getManifest(@CurrentTenantId() tenantId: string, @Param('tripId') tripId: string) {
+    return this.bookingService.getManifest(tenantId, tripId);
+  }
+
+  @Roles('OWNER', 'ADMIN', 'CONDUCTOR')
+  @Post('trips/:tripId/manifest/:ticketId/board')
+  boardTicket(@CurrentTenantId() tenantId: string, @Param('tripId') tripId: string, @Param('ticketId') ticketId: string) {
+    return this.bookingService.boardTicket(tenantId, tripId, ticketId);
+  }
+
+  @Get('trips/:tripId/occupancy')
+  getOccupancy(@CurrentTenantId() tenantId: string, @Param('tripId') tripId: string) {
+    return this.bookingService.getOccupancy(tenantId, tripId);
+  }
 }

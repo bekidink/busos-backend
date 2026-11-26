@@ -74,6 +74,13 @@ export class FleetService {
     });
   }
 
+  /** Internal, read-only lookup for scheduling to validate a crew assignment. */
+  async getCrewMemberForScheduling(tenantId: string, crewMemberId: string) {
+    const crew = await this.prisma.crewMember.findFirst({ where: { id: crewMemberId, tenantId } });
+    if (!crew) return null;
+    return { id: crew.id, tenantId: crew.tenantId, fullName: crew.fullName, role: crew.role, status: crew.status };
+  }
+
   /** Internal, read-only shape for scheduling to snapshot at trip-creation time. */
   async getVehicleForScheduling(tenantId: string, vehicleId: string) {
     const vehicle = await this.prisma.vehicle.findFirst({

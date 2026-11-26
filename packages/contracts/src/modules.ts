@@ -19,10 +19,12 @@ export const ROUTES: [prefix: string, service: ServiceName][] = [
   ['/api/v1/schedules', 'scheduling'],
   ['/api/v1/trips', 'scheduling'],
   ['/api/v1/bookings', 'scheduling'],
+  ['/api/v1/brokers', 'scheduling'],
   ['/api/v1/cashier-sessions', 'finance'],
   ['/api/v1/settlements', 'finance'],
   ['/api/v1/payouts', 'finance'],
   ['/api/v1/billing', 'finance'],
+  ['/api/v1/reports', 'finance'],
   ['/api/v1/notifications', 'notification'],
 ];
 

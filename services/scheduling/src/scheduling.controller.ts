@@ -3,7 +3,7 @@ import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { CurrentTenantId, Roles } from '@busos/common';
 
 import { SchedulingService } from './scheduling.service.js';
-import { CreateScheduleDto, CreateTripDto, GenerateTripsDto, UpdateTripStatusDto } from './scheduling.dto.js';
+import { AssignCrewDto, CreateScheduleDto, CreateTripDto, GenerateTripsDto, UpdateTripStatusDto } from './scheduling.dto.js';
 
 @ApiBearerAuth()
 @ApiTags('scheduling')
@@ -56,5 +56,11 @@ export class SchedulingController {
     @Body() dto: UpdateTripStatusDto,
   ) {
     return this.schedulingService.updateStatus(tenantId, tripId, dto.status);
+  }
+
+  @Roles('OWNER', 'ADMIN', 'DISPATCHER')
+  @Patch('trips/:tripId/assign-crew')
+  assignCrew(@CurrentTenantId() tenantId: string, @Param('tripId') tripId: string, @Body() dto: AssignCrewDto) {
+    return this.schedulingService.assignCrew(tenantId, tripId, dto);
   }
 }

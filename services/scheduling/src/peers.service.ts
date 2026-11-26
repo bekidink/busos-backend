@@ -1,7 +1,7 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { badRequest, INTERNAL_CLIENT } from '@busos/common';
 import type { InternalClient } from '@busos/common';
-import type { InternalRoute, InternalVehicle } from '@busos/contracts';
+import type { InternalCrewMember, InternalRoute, InternalVehicle } from '@busos/contracts';
 
 import { env } from './config.js';
 
@@ -27,6 +27,16 @@ export class PeersService {
       );
     } catch {
       throw badRequest('route_unavailable', 'Could not look up that route from the network service.');
+    }
+  }
+
+  async getCrewMember(tenantId: string, crewMemberId: string): Promise<InternalCrewMember> {
+    try {
+      return await this.client.get<InternalCrewMember>(
+        `${env.FLEET_URL}/api/v1/internal/crew/${crewMemberId}?tenantId=${tenantId}`,
+      );
+    } catch {
+      throw badRequest('crew_member_unavailable', 'Could not look up that crew member from the fleet service.');
     }
   }
 }

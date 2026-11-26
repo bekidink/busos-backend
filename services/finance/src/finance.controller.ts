@@ -79,4 +79,15 @@ export class FinanceController {
   markInvoicePaid(@CurrentTenantId() tenantId: string, @Param('invoiceId') invoiceId: string) {
     return this.financeService.markInvoicePaid(tenantId, invoiceId);
   }
+
+  @Roles('OWNER', 'ADMIN')
+  @Get('reports/revenue')
+  getRevenueReport(
+    @CurrentTenantId() tenantId: string,
+    @Query('from') from: string,
+    @Query('to') to: string,
+    @Query('branchId') branchId?: string,
+  ) {
+    return this.financeService.getRevenueReport(tenantId, { branchId, from, to });
+  }
 }

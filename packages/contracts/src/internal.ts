@@ -32,6 +32,14 @@ export interface InternalRoute {
   stops: InternalRouteStop[];
 }
 
+export interface InternalCrewMember {
+  id: string;
+  tenantId: string;
+  fullName: string;
+  role: 'DRIVER' | 'CONDUCTOR';
+  status: 'ACTIVE' | 'SUSPENDED';
+}
+
 export interface InternalPaymentRecord {
   bookingId: string;
   branchId: string | null;

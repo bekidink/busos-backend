@@ -282,4 +282,50 @@ export class BookingService {
       capturedAt: p.capturedAt?.toISOString() ?? null,
     }));
   }
+
+  /** The conductor's boarding list for a trip: every issued ticket, sorted by seat. */
+  async getManifest(tenantId: string, tripId: string) {
+    const trip = await this.prisma.trip.findFirst({ where: { id: tripId, tenantId } });
+    if (!trip) throw notFound('Trip');
+
+    const tickets = await this.prisma.ticket.findMany({
+      where: { booking: { tripId, tenantId }, status: { in: ['ISSUED', 'BOARDED'] } },
+      include: { booking: { select: { pnr: true, passengerPhone: true } } },
+      orderBy: { seatNumber: 'asc' },
+    });
+
+    return tickets.map((t) => ({
+      ticketId: t.id,
+      pnr: t.booking.pnr,
+      seatNumber: t.seatNumber,
+      passengerName: t.passengerName,
+      passengerPhone: t.booking.passengerPhone,
+      status: t.status,
+    }));
+  }
+
+  async boardTicket(tenantId: string, tripId: string, ticketId: string) {
+    const ticket = await this.prisma.ticket.findFirst({
+      where: { id: ticketId, booking: { tripId, tenantId } },
+    });
+    if (!ticket) throw notFound('Ticket');
+    if (ticket.status === 'CANCELLED') throw badRequest('ticket_cancelled', 'This ticket was cancelled.');
+    if (ticket.status === 'BOARDED') return ticket;
+    return this.prisma.ticket.update({ where: { id: ticketId }, data: { status: 'BOARDED' } });
+  }
+
+  /** Confirmed seats / total seats for a trip — a quick occupancy report for dispatch. */
+  async getOccupancy(tenantId: string, tripId: string) {
+    const trip = await this.prisma.trip.findFirst({ where: { id: tripId, tenantId }, include: { seatLocks: true } });
+    if (!trip) throw notFound('Trip');
+
+    const confirmedSeats = await this.prisma.seatBooking.count({ where: { tripId, status: 'CONFIRMED' } });
+    const totalSeats = trip.seatLocks.length;
+    return {
+      tripId,
+      totalSeats,
+      confirmedSeats,
+      occupancyRate: totalSeats > 0 ? Math.round((confirmedSeats / totalSeats) * 1000) / 1000 : 0,
+    };
+  }
 }

@@ -170,4 +170,23 @@ export class FinanceService {
     if (!invoice) throw notFound('Invoice');
     return this.prisma.tenantInvoice.update({ where: { id: invoiceId }, data: { status: 'PAID', paidAt: new Date() } });
   }
+
+  // ---- Reporting ----
+
+  /** Revenue for a period, broken down by payment method and by branch. */
+  async getRevenueReport(tenantId: string, filters: { branchId?: string; from: string; to: string }) {
+    const payments = await this.peers.listPayments(tenantId, filters);
+
+    const byMethod: Record<string, number> = {};
+    const byBranch: Record<string, number> = {};
+    let totalCents = 0;
+    for (const p of payments) {
+      totalCents += p.amountCents;
+      byMethod[p.method] = (byMethod[p.method] ?? 0) + p.amountCents;
+      const branchKey = p.branchId ?? 'unassigned';
+      byBranch[branchKey] = (byBranch[branchKey] ?? 0) + p.amountCents;
+    }
+
+    return { from: filters.from, to: filters.to, totalCents, transactionCount: payments.length, byMethod, byBranch };
+  }
 }
