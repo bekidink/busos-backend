@@ -74,11 +74,29 @@ export class FleetService {
     });
   }
 
+  /** Document types whose expiry blocks assignment (PRD 6.4.3, SC-1, SC-3). */
+  private async expiredBlockingDocumentTypes(where: { vehicleId?: string; crewMemberId?: string }) {
+    const docs = await this.prisma.vehicleDocument.findMany({
+      where: { ...where, expiresAt: { lt: new Date() } },
+      select: { type: true },
+    });
+    return [...new Set(docs.map((d) => d.type))];
+  }
+
   /** Internal, read-only lookup for scheduling to validate a crew assignment. */
   async getCrewMemberForScheduling(tenantId: string, crewMemberId: string) {
     const crew = await this.prisma.crewMember.findFirst({ where: { id: crewMemberId, tenantId } });
     if (!crew) return null;
-    return { id: crew.id, tenantId: crew.tenantId, fullName: crew.fullName, role: crew.role, status: crew.status };
+    const expiredDocumentTypes = await this.expiredBlockingDocumentTypes({ crewMemberId });
+    return {
+      id: crew.id,
+      tenantId: crew.tenantId,
+      fullName: crew.fullName,
+      role: crew.role,
+      status: crew.status,
+      hasBlockingExpiredDocuments: expiredDocumentTypes.length > 0,
+      expiredDocumentTypes,
+    };
   }
 
   /** Internal, read-only shape for scheduling to snapshot at trip-creation time. */
@@ -88,12 +106,15 @@ export class FleetService {
       include: { seatMap: { include: { seats: true } } },
     });
     if (!vehicle) return null;
+    const expiredDocumentTypes = await this.expiredBlockingDocumentTypes({ vehicleId });
     return {
       id: vehicle.id,
       tenantId: vehicle.tenantId,
       plateNumber: vehicle.plateNumber,
       capacity: vehicle.capacity,
       status: vehicle.status,
+      hasBlockingExpiredDocuments: expiredDocumentTypes.length > 0,
+      expiredDocumentTypes,
       seatMap: {
         id: vehicle.seatMap.id,
         seats: vehicle.seatMap.seats.map((s) => ({ id: s.id, seatNumber: s.seatNumber, rowIndex: s.rowIndex, colIndex: s.colIndex, type: s.type })),

@@ -17,6 +17,9 @@ export interface InternalVehicle {
   capacity: number;
   status: 'ACTIVE' | 'MAINTENANCE' | 'RETIRED';
   seatMap: { id: string; seats: InternalSeat[] };
+  /** Expired INSURANCE/ROADWORTHINESS/LIBRE record blocks assignment (PRD 6.4.3, SC-1). */
+  hasBlockingExpiredDocuments: boolean;
+  expiredDocumentTypes: string[];
 }
 
 export interface InternalRouteStop {
@@ -38,6 +41,9 @@ export interface InternalCrewMember {
   fullName: string;
   role: 'DRIVER' | 'CONDUCTOR';
   status: 'ACTIVE' | 'SUSPENDED';
+  /** Expired LICENSE record blocks assignment (PRD SC-3: block on mismatch or expiry). */
+  hasBlockingExpiredDocuments: boolean;
+  expiredDocumentTypes: string[];
 }
 
 export interface InternalPaymentRecord {

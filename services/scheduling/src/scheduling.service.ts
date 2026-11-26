@@ -82,6 +82,15 @@ export class SchedulingService {
     if (route.stops.length < 2) throw badRequest('route_too_short', "Route needs at least an origin and a destination.");
 
     const vehicle = await this.peers.getVehicle(tenantId, dto.vehicleId);
+    if (vehicle.status !== 'ACTIVE') {
+      throw badRequest('vehicle_not_active', `Vehicle is ${vehicle.status.toLowerCase()} and cannot be assigned to a trip.`);
+    }
+    if (vehicle.hasBlockingExpiredDocuments) {
+      throw badRequest(
+        'vehicle_documents_expired',
+        `Vehicle has expired documents (${vehicle.expiredDocumentTypes.join(', ')}) and cannot be assigned to a trip.`,
+      );
+    }
     const departureAt = new Date(dto.departureAt);
 
     return this.prisma.$transaction(async (tx) => {
@@ -155,11 +164,23 @@ export class SchedulingService {
       const driver = await this.peers.getCrewMember(tenantId, dto.driverId);
       if (driver.role !== 'DRIVER') throw badRequest('wrong_role', 'That crew member is not registered as a driver.');
       if (driver.status !== 'ACTIVE') throw badRequest('crew_inactive', 'That driver is suspended.');
+      if (driver.hasBlockingExpiredDocuments) {
+        throw badRequest(
+          'crew_documents_expired',
+          `Driver has expired documents (${driver.expiredDocumentTypes.join(', ')}) and cannot be assigned (PRD SC-3).`,
+        );
+      }
     }
     if (dto.conductorId) {
       const conductor = await this.peers.getCrewMember(tenantId, dto.conductorId);
       if (conductor.role !== 'CONDUCTOR') throw badRequest('wrong_role', 'That crew member is not registered as a conductor.');
       if (conductor.status !== 'ACTIVE') throw badRequest('crew_inactive', 'That conductor is suspended.');
+      if (conductor.hasBlockingExpiredDocuments) {
+        throw badRequest(
+          'crew_documents_expired',
+          `Conductor has expired documents (${conductor.expiredDocumentTypes.join(', ')}) and cannot be assigned.`,
+        );
+      }
     }
 
     return this.prisma.trip.update({
