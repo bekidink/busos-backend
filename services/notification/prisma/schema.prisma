@@ -1,0 +1,54 @@
+// Notification Service - consumes domain events from the stream and records
+// what was sent. The actual SMS/email gateway integration (e.g. an Ethiopian
+// SMS aggregator) is not wired up yet; `send()` just logs a row here, which
+// is enough to prove the event-driven multi-channel plumbing end to end.
+
+generator client {
+  provider            = "prisma-client"
+  output              = "../src/generated/prisma"
+  moduleFormat        = "esm"
+  importFileExtension = "js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+/// Inbox for idempotent event consumption.
+model ProcessedEvent {
+  eventId     String   @id @map("event_id") @db.Uuid
+  eventType   String   @map("event_type")
+  processedAt DateTime @default(now()) @map("processed_at") @db.Timestamptz(3)
+
+  @@map("processed_events")
+}
+
+enum NotificationChannel {
+  SMS
+  EMAIL
+
+  @@map("notification_channel")
+}
+
+enum NotificationStatus {
+  SENT
+  FAILED
+
+  @@map("notification_status")
+}
+
+model NotificationLog {
+  id       String @id @default(uuid()) @db.Uuid
+  tenantId String @map("tenant_id") @db.Uuid
+
+  channel   NotificationChannel
+  recipient String
+  template  String
+  payload   Json
+  status    NotificationStatus  @default(SENT)
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@index([tenantId, createdAt])
+  @@map("notification_logs")
+}

@@ -1,0 +1,9 @@
+packages:
+  - packages/*
+  - services/*
+  - apps/*
+allowBuilds:
+  '@prisma/engines': true
+  '@scarf/scarf': false # Swagger UI usage telemetry
+  argon2: true
+  prisma: true

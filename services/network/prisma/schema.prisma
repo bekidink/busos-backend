@@ -1,0 +1,63 @@
+// Network Service - stops and routes (ordered waypoints). RouteStop.sequence
+// is the source of truth scheduling snapshots into TripStop, which the
+// booking engine's segment-overlap checks are keyed on.
+
+generator client {
+  provider            = "prisma-client"
+  output              = "../src/generated/prisma"
+  moduleFormat        = "esm"
+  importFileExtension = "js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+model Stop {
+  id       String @id @default(uuid()) @db.Uuid
+  tenantId String @map("tenant_id") @db.Uuid
+
+  name      String
+  city      String
+  latitude  Float?
+  longitude Float?
+
+  routeStops RouteStop[]
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@index([tenantId])
+  @@map("stops")
+}
+
+model Route {
+  id       String @id @default(uuid()) @db.Uuid
+  tenantId String @map("tenant_id") @db.Uuid
+
+  name String
+  code String
+
+  stops RouteStop[]
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@unique([tenantId, code])
+  @@map("routes")
+}
+
+model RouteStop {
+  id      String @id @default(uuid()) @db.Uuid
+  routeId String @map("route_id") @db.Uuid
+  route   Route  @relation(fields: [routeId], references: [id], onDelete: Cascade)
+  stopId  String @map("stop_id") @db.Uuid
+  stop    Stop   @relation(fields: [stopId], references: [id])
+
+  sequence             Int
+  distanceFromOriginKm Float @default(0) @map("distance_from_origin_km")
+  offsetMinutes        Int   @default(0) @map("offset_minutes")
+
+  @@unique([routeId, sequence])
+  @@unique([routeId, stopId])
+  @@map("route_stops")
+}

@@ -1,0 +1,142 @@
+// Fleet Service - vehicles, seat maps and crew (drivers/conductors), plus the
+// compliance documents operators must track (Release 1: vehicle & crew docs).
+
+generator client {
+  provider            = "prisma-client"
+  output              = "../src/generated/prisma"
+  moduleFormat        = "esm"
+  importFileExtension = "js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+model SeatMap {
+  id       String @id @default(uuid()) @db.Uuid
+  tenantId String @map("tenant_id") @db.Uuid
+
+  name      String
+  rows      Int
+  columns   Int
+  seatCount Int    @map("seat_count")
+
+  seats    Seat[]
+  vehicles Vehicle[]
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@map("seat_maps")
+}
+
+enum SeatType {
+  STANDARD
+  VIP
+
+  @@map("seat_type")
+}
+
+model Seat {
+  id        String  @id @default(uuid()) @db.Uuid
+  seatMapId String  @map("seat_map_id") @db.Uuid
+  seatMap   SeatMap @relation(fields: [seatMapId], references: [id], onDelete: Cascade)
+
+  seatNumber String   @map("seat_number")
+  rowIndex   Int      @map("row_index")
+  colIndex   Int      @map("col_index")
+  deckLevel  Int      @default(1) @map("deck_level")
+  type       SeatType @default(STANDARD)
+
+  @@unique([seatMapId, seatNumber])
+  @@map("seats")
+}
+
+enum VehicleStatus {
+  ACTIVE
+  MAINTENANCE
+  RETIRED
+
+  @@map("vehicle_status")
+}
+
+model Vehicle {
+  id       String @id @default(uuid()) @db.Uuid
+  tenantId String @map("tenant_id") @db.Uuid
+
+  plateNumber String        @map("plate_number")
+  capacity    Int
+  seatMapId   String        @map("seat_map_id") @db.Uuid
+  seatMap     SeatMap       @relation(fields: [seatMapId], references: [id])
+  status      VehicleStatus @default(ACTIVE)
+
+  documents VehicleDocument[]
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@unique([tenantId, plateNumber])
+  @@map("vehicles")
+}
+
+enum DocumentType {
+  INSURANCE
+  ROADWORTHINESS
+  LIBRE
+  LICENSE
+
+  @@map("document_type")
+}
+
+/// Compliance documents for a vehicle or a crew member (one of vehicleId /
+/// crewMemberId is set). Release 1: expiring documents drive a dispatcher's
+/// warning before a trip is assigned.
+model VehicleDocument {
+  id            String   @id @default(uuid()) @db.Uuid
+  tenantId      String   @map("tenant_id") @db.Uuid
+  vehicleId     String?  @map("vehicle_id") @db.Uuid
+  vehicle       Vehicle? @relation(fields: [vehicleId], references: [id], onDelete: Cascade)
+  crewMemberId  String?  @map("crew_member_id") @db.Uuid
+  crewMember    CrewMember? @relation(fields: [crewMemberId], references: [id], onDelete: Cascade)
+
+  type           DocumentType
+  documentNumber String       @map("document_number")
+  issuedAt       DateTime?    @map("issued_at") @db.Timestamptz(3)
+  expiresAt      DateTime     @map("expires_at") @db.Timestamptz(3)
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@index([tenantId, expiresAt])
+  @@map("vehicle_documents")
+}
+
+enum CrewRole {
+  DRIVER
+  CONDUCTOR
+
+  @@map("crew_role")
+}
+
+enum CrewStatus {
+  ACTIVE
+  SUSPENDED
+
+  @@map("crew_status")
+}
+
+model CrewMember {
+  id       String @id @default(uuid()) @db.Uuid
+  tenantId String @map("tenant_id") @db.Uuid
+
+  fullName      String   @map("full_name")
+  phone         String?
+  role          CrewRole
+  licenseNumber String?  @map("license_number")
+  status        CrewStatus @default(ACTIVE)
+
+  documents VehicleDocument[]
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@map("crew_members")
+}

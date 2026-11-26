@@ -1,0 +1,133 @@
+// Identity Service - owns tenants, users, staff memberships and sessions.
+// Issues both user access/refresh tokens and short-lived service tokens for
+// internal service-to-service calls (it alone holds the RS256 private key).
+
+generator client {
+  provider            = "prisma-client"
+  output              = "../src/generated/prisma"
+  moduleFormat        = "esm"
+  importFileExtension = "js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum TenantStatus {
+  SANDBOX
+  ACTIVE
+  SUSPENDED
+
+  @@map("tenant_status")
+}
+
+model Tenant {
+  id        String       @id @default(uuid()) @db.Uuid
+  name      String
+  slug      String       @unique
+  status    TenantStatus @default(SANDBOX)
+  timezone  String       @default("Africa/Addis_Ababa")
+  createdAt DateTime     @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime     @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  branches    Branch[]
+  memberships Membership[]
+
+  @@map("tenants")
+}
+
+model Branch {
+  id       String @id @default(uuid()) @db.Uuid
+  tenantId String @map("tenant_id") @db.Uuid
+  tenant   Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  name    String
+  code    String
+  city    String?
+  address String?
+
+  memberships Membership[]
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@unique([tenantId, code])
+  @@map("branches")
+}
+
+model User {
+  id           String  @id @default(uuid()) @db.Uuid
+  email        String? @unique
+  phone        String? @unique
+  passwordHash String  @map("password_hash")
+  fullName     String  @map("full_name")
+  isSuperAdmin Boolean @default(false) @map("is_super_admin")
+
+  memberships Membership[]
+  sessions    Session[]
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@map("users")
+}
+
+enum MembershipRole {
+  OWNER
+  ADMIN
+  DISPATCHER
+  CASHIER
+  CONDUCTOR
+  DRIVER
+
+  @@map("membership_role")
+}
+
+enum MembershipStatus {
+  ACTIVE
+  SUSPENDED
+
+  @@map("membership_status")
+}
+
+model Membership {
+  id       String @id @default(uuid()) @db.Uuid
+  tenantId String @map("tenant_id") @db.Uuid
+  tenant   Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  userId   String @map("user_id") @db.Uuid
+  user     User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  role     MembershipRole
+  branchId String?          @map("branch_id") @db.Uuid
+  branch   Branch?          @relation(fields: [branchId], references: [id])
+  status   MembershipStatus @default(ACTIVE)
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@unique([tenantId, userId])
+  @@map("memberships")
+}
+
+/// One row per refresh session. Refreshing rotates `tokenHash` in place
+/// (a simplification versus a full rotation-family reuse-detection scheme);
+/// logging out sets `revokedAt` and the identity verifier also checks Redis
+/// so already-issued access tokens for the session are rejected immediately.
+model Session {
+  id        String    @id @default(uuid()) @db.Uuid
+  userId    String    @map("user_id") @db.Uuid
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tenantId  String?   @map("tenant_id") @db.Uuid
+
+  /// SHA-256 of the current refresh token secret; the secret itself is never stored.
+  tokenHash String    @map("token_hash")
+  expiresAt DateTime  @map("expires_at") @db.Timestamptz(3)
+  revokedAt DateTime? @map("revoked_at") @db.Timestamptz(3)
+  userAgent String?   @map("user_agent")
+  ipAddress String?   @map("ip_address")
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@map("sessions")
+}

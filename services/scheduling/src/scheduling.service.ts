@@ -1,0 +1,159 @@
+import { Injectable } from '@nestjs/common';
+import { badRequest, emitEvent, notFound } from '@busos/common';
+
+import { PrismaService } from './prisma.service.js';
+import { PeersService } from './peers.service.js';
+import type { CreateScheduleDto, CreateTripDto, GenerateTripsDto } from './scheduling.dto.js';
+
+type TripStatus = 'SCHEDULED' | 'BOARDING' | 'DEPARTED' | 'COMPLETED' | 'CANCELLED';
+
+const TRIP_TRANSITIONS: Record<TripStatus, TripStatus[]> = {
+  SCHEDULED: ['BOARDING', 'CANCELLED'],
+  BOARDING: ['DEPARTED', 'CANCELLED'],
+  DEPARTED: ['COMPLETED'],
+  COMPLETED: [],
+  CANCELLED: [],
+};
+
+@Injectable()
+export class SchedulingService {
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly peers: PeersService,
+  ) {}
+
+  createSchedule(tenantId: string, dto: CreateScheduleDto) {
+    return this.prisma.schedule.create({
+      data: {
+        tenantId,
+        routeId: dto.routeId,
+        vehicleId: dto.vehicleId,
+        departureTime: dto.departureTime,
+        daysOfWeek: dto.daysOfWeek,
+        basePriceCents: dto.basePriceCents,
+        effectiveFrom: new Date(dto.effectiveFrom),
+        effectiveTo: dto.effectiveTo ? new Date(dto.effectiveTo) : null,
+      },
+    });
+  }
+
+  listSchedules(tenantId: string) {
+    return this.prisma.schedule.findMany({ where: { tenantId } });
+  }
+
+  async generateTrips(tenantId: string, scheduleId: string, dto: GenerateTripsDto) {
+    const schedule = await this.prisma.schedule.findFirst({ where: { id: scheduleId, tenantId } });
+    if (!schedule) throw notFound('Schedule');
+    if (!schedule.vehicleId) throw badRequest('vehicle_required', 'Schedule has no vehicle assigned yet.');
+
+    const [hour = 0, minute = 0] = schedule.departureTime.split(':').map(Number);
+    const from = new Date(dto.from);
+    const to = new Date(dto.to);
+    const created = [];
+
+    for (let day = new Date(from); day <= to; day.setDate(day.getDate() + 1)) {
+      if (!schedule.daysOfWeek.includes(day.getDay())) continue;
+      const departureAt = new Date(day);
+      departureAt.setHours(hour, minute, 0, 0);
+      if (departureAt < schedule.effectiveFrom) continue;
+      if (schedule.effectiveTo && departureAt > schedule.effectiveTo) continue;
+
+      const trip = await this.createTrip(tenantId, {
+        routeId: schedule.routeId,
+        vehicleId: schedule.vehicleId,
+        departureAt: departureAt.toISOString(),
+        basePriceCents: schedule.basePriceCents,
+        currency: schedule.currency,
+        scheduleId: schedule.id,
+      });
+      created.push(trip);
+    }
+
+    return created;
+  }
+
+  async createTrip(tenantId: string, dto: CreateTripDto) {
+    const route = await this.peers.getRoute(tenantId, dto.routeId);
+    if (route.stops.length < 2) throw badRequest('route_too_short', "Route needs at least an origin and a destination.");
+
+    const vehicle = await this.peers.getVehicle(tenantId, dto.vehicleId);
+    const departureAt = new Date(dto.departureAt);
+
+    return this.prisma.$transaction(async (tx) => {
+      const trip = await tx.trip.create({
+        data: {
+          tenantId,
+          scheduleId: dto.scheduleId,
+          routeId: dto.routeId,
+          vehicleId: dto.vehicleId,
+          departureAt,
+          basePriceCents: dto.basePriceCents,
+          currency: dto.currency ?? 'ETB',
+        },
+      });
+
+      await tx.tripStop.createMany({
+        data: route.stops.map((stop) => ({
+          tripId: trip.id,
+          stopId: stop.stopId,
+          sequence: stop.sequence,
+          scheduledArrivalAt: new Date(departureAt.getTime() + stop.offsetMinutes * 60_000),
+          scheduledDepartureAt: new Date(departureAt.getTime() + stop.offsetMinutes * 60_000),
+        })),
+      });
+
+      await tx.seatLock.createMany({
+        data: vehicle.seatMap.seats.map((seat) => ({
+          tripId: trip.id,
+          seatId: seat.id,
+          seatNumber: seat.seatNumber,
+          type: seat.type,
+        })),
+      });
+
+      return trip;
+    });
+  }
+
+  listTrips(tenantId: string, filters: { routeId?: string; date?: string }) {
+    const where: Record<string, unknown> = { tenantId };
+    if (filters.routeId) where.routeId = filters.routeId;
+    if (filters.date) {
+      const start = new Date(filters.date);
+      start.setHours(0, 0, 0, 0);
+      const end = new Date(start);
+      end.setDate(end.getDate() + 1);
+      where.departureAt = { gte: start, lt: end };
+    }
+    return this.prisma.trip.findMany({ where, orderBy: { departureAt: 'asc' } });
+  }
+
+  async getTrip(tenantId: string, tripId: string) {
+    const trip = await this.prisma.trip.findFirst({
+      where: { id: tripId, tenantId },
+      include: { tripStops: { orderBy: { sequence: 'asc' } }, seatLocks: true },
+    });
+    if (!trip) throw notFound('Trip');
+    return trip;
+  }
+
+  async updateStatus(tenantId: string, tripId: string, status: TripStatus) {
+    const trip = await this.prisma.trip.findFirst({ where: { id: tripId, tenantId } });
+    if (!trip) throw notFound('Trip');
+
+    const allowed = TRIP_TRANSITIONS[trip.status as TripStatus];
+    if (!allowed.includes(status)) {
+      throw badRequest('invalid_transition', `Cannot move a trip from ${trip.status} to ${status}.`);
+    }
+
+    return this.prisma.$transaction(async (tx) => {
+      const updated = await tx.trip.update({ where: { id: tripId }, data: { status } });
+      if (status === 'DEPARTED') {
+        await emitEvent(tx, 'scheduling-service', 'trip.departed', tripId, { tenantId, tripId });
+      } else if (status === 'COMPLETED') {
+        await emitEvent(tx, 'scheduling-service', 'trip.completed', tripId, { tenantId, tripId });
+      }
+      return updated;
+    });
+  }
+}

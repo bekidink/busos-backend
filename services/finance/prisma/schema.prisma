@@ -1,0 +1,141 @@
+// Finance Service - cash reconciliation, trip settlement sheets,
+// vehicle-owner payouts and the platform's own tenant billing. Reads payment
+// records from the scheduling service's internal API rather than owning
+// them, since a booking's payment must stay atomic with its own
+// confirmation (scheduling owns that transaction).
+
+generator client {
+  provider            = "prisma-client"
+  output              = "../src/generated/prisma"
+  moduleFormat        = "esm"
+  importFileExtension = "js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+model OutboxEvent {
+  id          String    @id @db.Uuid
+  eventType   String    @map("event_type")
+  payload     Json
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  publishedAt DateTime? @map("published_at") @db.Timestamptz(3)
+  attempts    Int       @default(0)
+  lastError   String?   @map("last_error")
+
+  @@index([publishedAt, createdAt])
+  @@map("outbox_events")
+}
+
+enum CashierSessionStatus {
+  OPEN
+  CLOSED
+
+  @@map("cashier_session_status")
+}
+
+model CashierSession {
+  id       String @id @default(uuid()) @db.Uuid
+  tenantId String @map("tenant_id") @db.Uuid
+  branchId String @map("branch_id") @db.Uuid
+  userId   String @map("user_id") @db.Uuid
+
+  openingFloatCents Int                   @map("opening_float_cents")
+  closingCashCents  Int?                  @map("closing_cash_cents")
+  expectedCashCents Int?                  @map("expected_cash_cents")
+  varianceCents     Int?                  @map("variance_cents")
+  status            CashierSessionStatus  @default(OPEN)
+
+  openedAt DateTime  @default(now()) @map("opened_at") @db.Timestamptz(3)
+  closedAt DateTime? @map("closed_at") @db.Timestamptz(3)
+
+  @@index([tenantId, branchId, status])
+  @@map("cashier_sessions")
+}
+
+enum SettlementStatus {
+  DRAFT
+  FINAL
+
+  @@map("settlement_status")
+}
+
+/// One settlement sheet per trip: total fares collected, split between the
+/// operator and the vehicle owner (Release 1).
+model TripSettlement {
+  id       String @id @default(uuid()) @db.Uuid
+  tenantId String @map("tenant_id") @db.Uuid
+  tripId   String @unique @map("trip_id") @db.Uuid
+  vehicleId String @map("vehicle_id") @db.Uuid
+
+  totalRevenueCents      Int              @map("total_revenue_cents")
+  vehicleOwnerShareBps   Int              @map("vehicle_owner_share_bps") // basis points, e.g. 3000 = 30%
+  vehicleOwnerShareCents Int              @map("vehicle_owner_share_cents")
+  operatorShareCents     Int              @map("operator_share_cents")
+  status                 SettlementStatus @default(DRAFT)
+
+  payoutId String?        @map("payout_id") @db.Uuid
+  payout   VehicleOwnerPayout? @relation(fields: [payoutId], references: [id])
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@index([tenantId, vehicleId])
+  @@map("trip_settlements")
+}
+
+enum PayoutStatus {
+  PENDING
+  PAID
+
+  @@map("payout_status")
+}
+
+/// Aggregates one or more trip settlements for a vehicle over a period into a
+/// single payout to the vehicle's owner (Release 1).
+model VehicleOwnerPayout {
+  id        String @id @default(uuid()) @db.Uuid
+  tenantId  String @map("tenant_id") @db.Uuid
+  vehicleId String @map("vehicle_id") @db.Uuid
+
+  periodStart  DateTime     @map("period_start") @db.Timestamptz(3)
+  periodEnd    DateTime     @map("period_end") @db.Timestamptz(3)
+  amountCents  Int          @map("amount_cents")
+  status       PayoutStatus @default(PENDING)
+  paidAt       DateTime?    @map("paid_at") @db.Timestamptz(3)
+  reference    String?
+
+  settlements TripSettlement[]
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@index([tenantId, vehicleId, status])
+  @@map("vehicle_owner_payouts")
+}
+
+enum InvoiceStatus {
+  OPEN
+  PAID
+  VOID
+
+  @@map("invoice_status")
+}
+
+/// The platform's own subscription fee charged to an operator tenant (not a
+/// passenger-facing invoice) - MVP A "tenant billing".
+model TenantInvoice {
+  id       String @id @default(uuid()) @db.Uuid
+  tenantId String @map("tenant_id") @db.Uuid
+
+  periodStart DateTime      @map("period_start") @db.Timestamptz(3)
+  periodEnd   DateTime      @map("period_end") @db.Timestamptz(3)
+  amountCents Int           @map("amount_cents")
+  currency    String        @default("ETB")
+  status      InvoiceStatus @default(OPEN)
+  paidAt      DateTime?     @map("paid_at") @db.Timestamptz(3)
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@index([tenantId, status])
+  @@map("tenant_invoices")
+}
