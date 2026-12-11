@@ -12,7 +12,7 @@ import type { MembershipRole } from '@busos/contracts';
 import type { Request } from 'express';
 
 import { AppError } from '../errors.js';
-import { INTERNAL_CALLERS_KEY, IS_PUBLIC_KEY, ROLES_KEY } from './decorators.js';
+import { ALLOW_GUEST_KEY, INTERNAL_CALLERS_KEY, IS_PUBLIC_KEY, ROLES_KEY } from './decorators.js';
 import { AccessTokenVerifier, type TokenVerifierOptions } from './token-verifier.js';
 
 export const ACCESS_TOKEN_VERIFIER = Symbol('ACCESS_TOKEN_VERIFIER');
@@ -56,9 +56,17 @@ export class AuthGuard implements CanActivate {
       throw new AppError(401, 'unauthorized', 'Invalid or expired access token');
     }
 
+    const user = req.user as { role: MembershipRole | null; isSuperAdmin: boolean; isGuest: boolean };
+    const allowGuest = this.reflector.getAllAndOverride<boolean>(ALLOW_GUEST_KEY, targets);
+
+    if (user.isGuest) {
+      // Guests are allow-listed per route, never admitted by the absence of a `@Roles` check.
+      if (!allowGuest) throw new AppError(403, 'forbidden', 'This action requires a staff account');
+      return true;
+    }
+
     const requiredRoles = this.reflector.getAllAndOverride<MembershipRole[] | undefined>(ROLES_KEY, targets);
     if (requiredRoles && requiredRoles.length > 0) {
-      const user = req.user as { role: MembershipRole | null; isSuperAdmin: boolean };
       if (!user.isSuperAdmin && (!user.role || !requiredRoles.includes(user.role))) {
         throw new AppError(403, 'forbidden', 'Your role does not permit this action');
       }

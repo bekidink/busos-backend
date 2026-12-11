@@ -18,7 +18,24 @@ const publicKeyB64 = Buffer.from(publicKey).toString('base64');
 const privateKeyB64 = Buffer.from(privateKey).toString('base64');
 
 // Only services that call another service internally need a client secret.
-const CALLER_SERVICES = ['scheduling', 'inventory', 'booking', 'sales', 'finance'];
+const CALLER_SERVICES = [
+  'scheduling',
+  'inventory',
+  'booking',
+  'sales',
+  'finance',
+  'pricing',
+  'kyc',
+  'parcel',
+  'search',
+  'analytics',
+  'data-ops',
+  'fleet',
+  'procurement',
+  // Identity calls itself (via its own /internal/token) to mint a service token, then calls
+  // platform-billing to report staff_users usage after creating a membership.
+  'identity',
+];
 const serviceSecrets = Object.fromEntries(CALLER_SERVICES.map((name) => [name, randomBytes(32).toString('base64url')]));
 
 const services = [
@@ -32,6 +49,22 @@ const services = [
   'sales',
   'finance',
   'notification',
+  'pricing',
+  'platform-billing',
+  'compliance',
+  'file-storage',
+  'kyc',
+  'support',
+  'parcel',
+  'search',
+  'procurement',
+  'loyalty',
+  'approvals',
+  'integration',
+  'analytics',
+  'status-page',
+  'data-ops',
+  'risk',
 ];
 
 function writeEnvFor(dir, transform) {

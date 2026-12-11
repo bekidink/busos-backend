@@ -67,3 +67,62 @@ model SeatBooking {
   @@index([bookingId])
   @@map("seat_bookings")
 }
+
+enum AddOnCategory {
+  FOOD
+  BAGGAGE_ALLOWANCE
+  LOUNGE
+  OTHER
+
+  @@map("add_on_category")
+}
+
+/// An ancillary, sellable add-on a tenant offers alongside a ticket (a meal,
+/// extra baggage allowance, lounge access, etc). Catalog data only - selecting
+/// one for a specific booking is recorded separately in AddOnSelection.
+model AddOnService {
+  id          String         @id @default(uuid()) @db.Uuid
+  tenantId    String         @map("tenant_id") @db.Uuid
+  name        String
+  description String?
+  category    AddOnCategory  @default(OTHER)
+  priceCents  Int            @map("price_cents")
+  active      Boolean        @default(true)
+  /// Opaque reference to services/network's Route (no real FK, separate database) - when set,
+  /// this add-on only applies to bookings on that specific route. Null means tenant-wide,
+  /// same pattern as pricing's PromoCode.routeId.
+  routeId     String?        @map("route_id") @db.Uuid
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  selections AddOnSelection[]
+
+  @@index([tenantId, category])
+  @@index([tenantId, routeId])
+  @@map("add_on_services")
+}
+
+/// One passenger's choice of an add-on for a specific booking, with the price
+/// snapshotted at selection time so later catalog price changes never alter
+/// an already-made selection. `bookingId` is an opaque reference to the
+/// Booking service's own Booking.id (no cross-database foreign key, same
+/// pattern as SeatBooking.bookingId above); `addOnServiceId` is a real FK
+/// since AddOnService lives in this same database.
+model AddOnSelection {
+  id             String @id @default(uuid()) @db.Uuid
+  tenantId       String @map("tenant_id") @db.Uuid
+  bookingId      String @map("booking_id") @db.Uuid
+  addOnServiceId String @map("add_on_service_id") @db.Uuid
+
+  addOnService AddOnService @relation(fields: [addOnServiceId], references: [id])
+
+  quantity                  Int @default(1)
+  unitPriceCentsAtSelection Int @map("unit_price_cents_at_selection")
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@index([tenantId, bookingId])
+  @@index([addOnServiceId])
+  @@map("add_on_selections")
+}

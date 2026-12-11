@@ -37,12 +37,28 @@ export interface CashierSessionClosedEvent {
   varianceCents: number;
 }
 
+/** Fired by Compliance itself when a HIGH/CRITICAL-severity emergency incident is reported,
+ * so it lands in the immutable audit trail and is available to any future alerting consumer
+ * (e.g. a notification service) via the shared stream, without Compliance taking a dependency
+ * on that consumer. */
+export interface EmergencyIncidentReportedEvent {
+  tenantId: string;
+  incidentId: string;
+  tripId: string | null;
+  vehicleId: string | null;
+  severity: 'HIGH' | 'CRITICAL';
+  category: string;
+  description: string;
+  reportedBy: 'STAFF' | 'GUEST';
+}
+
 export interface EventCatalog {
   'ticket.issued': TicketIssuedEvent;
   'booking.cancelled': BookingCancelledEvent;
   'trip.departed': TripDepartedEvent;
   'trip.completed': TripCompletedEvent;
   'cashier-session.closed': CashierSessionClosedEvent;
+  'emergency-incident.reported': EmergencyIncidentReportedEvent;
 }
 
 export type EventType = keyof EventCatalog;
@@ -53,4 +69,5 @@ export const EVENT_SCHEMA_VERSIONS: Record<EventType, number> = {
   'trip.departed': 1,
   'trip.completed': 1,
   'cashier-session.closed': 1,
+  'emergency-incident.reported': 1,
 };

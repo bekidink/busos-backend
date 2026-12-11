@@ -15,6 +15,7 @@
     "migrate:dev": "pnpm -r --filter \"./services/*\" prisma:migrate:dev",
     "build": "pnpm generate && pnpm -r build",
     "dev": "pnpm -r --parallel --filter \"./services/*\" --filter ./apps/gateway start:dev",
+    "dev:frontend": "pnpm -r --parallel --filter ./apps/web --filter ./apps/admin dev",
     "typecheck": "pnpm -r typecheck",
     "test": "pnpm -r test",
     "format": "prettier --write \"**/*.{ts,json,md}\"",

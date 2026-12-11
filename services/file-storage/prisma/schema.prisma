@@ -1,0 +1,91 @@
+// File Storage Service - a small object store for evidence/attachments other
+// services need to hold (KYC evidence, support attachments). Files live on
+// local disk under STORAGE_ROOT; this service only owns the metadata and the
+// read/write path, so callers never touch the filesystem layout directly.
+
+generator client {
+  provider            = "prisma-client"
+  output              = "../src/generated/prisma"
+  moduleFormat        = "esm"
+  importFileExtension = "js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+/// Document sensitivity classification. Default INTERNAL matches the
+/// existing behaviour for files uploaded before this field existed.
+enum FileClassification {
+  PUBLIC
+  INTERNAL
+  CONFIDENTIAL
+  RESTRICTED
+
+  @@map("file_classification")
+}
+
+/// Malware scan outcome. See FileStorageService's scan stub for details -
+/// this is not a real AV engine.
+enum FileScanStatus {
+  PENDING
+  CLEAN
+  INFECTED
+  SKIPPED
+
+  @@map("file_scan_status")
+}
+
+enum FileAccessAction {
+  VIEW
+  DOWNLOAD
+
+  @@map("file_access_action")
+}
+
+model FileObject {
+  id           String  @id @default(uuid()) @db.Uuid
+  tenantId     String  @map("tenant_id") @db.Uuid
+  category     String
+  originalName String  @map("original_name")
+  mimeType     String  @map("mime_type")
+  sizeBytes    Int     @map("size_bytes")
+  storagePath  String  @map("storage_path")
+
+  uploadedByUserId String? @map("uploaded_by_user_id") @db.Uuid
+
+  /// Evidence-vault metadata: sensitivity, retention and legal/compliance hold.
+  classification     FileClassification @default(INTERNAL)
+  retentionExpiresAt DateTime?          @map("retention_expires_at") @db.Timestamptz(3)
+  /// While true, retention expiry and any future deletion must be refused (409).
+  legalHold          Boolean            @default(false) @map("legal_hold")
+
+  /// Malware scan state - set PENDING on upload, then CLEAN/INFECTED once the
+  /// (stub) scan completes synchronously. See FileStorageService.scanBuffer().
+  scanStatus      FileScanStatus @default(PENDING) @map("scan_status")
+  scanCompletedAt DateTime?      @map("scan_completed_at") @db.Timestamptz(3)
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  accessLogs FileAccessLog[]
+
+  @@index([tenantId, category])
+  @@index([tenantId, retentionExpiresAt])
+  @@map("file_objects")
+}
+
+/// One row per view/download of a file, for evidence-vault audit purposes.
+/// accessedByUserId is nullable: access via a signed URL or an internal
+/// service-to-service call has no end-user to attribute.
+model FileAccessLog {
+  id     String     @id @default(uuid()) @db.Uuid
+  fileId String     @map("file_id") @db.Uuid
+  file   FileObject @relation(fields: [fileId], references: [id], onDelete: Cascade)
+
+  accessedByUserId String?           @map("accessed_by_user_id") @db.Uuid
+  action           FileAccessAction
+  accessedAt       DateTime          @default(now()) @map("accessed_at") @db.Timestamptz(3)
+
+  @@index([fileId, accessedAt])
+  @@map("file_access_logs")
+}

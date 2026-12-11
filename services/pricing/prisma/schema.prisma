@@ -1,0 +1,93 @@
+// Pricing Service - fare rules per route and promo codes (PRD Section 18 gap:
+// fare was a flat `basePriceCents` per trip with no rules/discounts). Booking
+// asks this service for a quote; when a route has no fare rule, the quote
+// falls back to the trip's own flat price so existing trips keep working
+// unchanged.
+
+generator client {
+  provider            = "prisma-client"
+  output              = "../src/generated/prisma"
+  moduleFormat        = "esm"
+  importFileExtension = "js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+/// A distance-based fare table for one route. At most one active rule per
+/// (tenant, route) - a newer rule should deactivate the old one rather than
+/// stack with it.
+model FareRule {
+  id            String   @id @default(uuid()) @db.Uuid
+  tenantId      String   @map("tenant_id") @db.Uuid
+  routeId       String   @map("route_id") @db.Uuid
+  baseFareCents Int      @map("base_fare_cents")
+  perKmCents    Int      @default(0) @map("per_km_cents")
+  currency      String   @default("ETB")
+  active        Boolean  @default(true)
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@unique([tenantId, routeId])
+  @@map("fare_rules")
+}
+
+enum FareModifierKind {
+  DATE_RANGE
+  DAYS_OF_WEEK
+
+  @@map("fare_modifier_kind")
+}
+
+/// A seasonal (DATE_RANGE) or weekend/day-of-week (DAYS_OF_WEEK) surcharge or discount applied
+/// on top of a route's base fare, before any promo code. `routeId` null means "every route for
+/// this tenant". Multiple matching modifiers stack multiplicatively, in no particular order -
+/// operators should keep overlapping rules simple (one seasonal + one weekend rule, say) rather
+/// than relying on precise ordering.
+model FareModifier {
+  id       String           @id @default(uuid()) @db.Uuid
+  tenantId String           @map("tenant_id") @db.Uuid
+  routeId  String?          @map("route_id") @db.Uuid
+  name     String
+  kind     FareModifierKind
+
+  /// 0=Sunday..6=Saturday. Used only when kind=DAYS_OF_WEEK.
+  daysOfWeek Int[]     @map("days_of_week")
+  /// Inclusive bounds. Used only when kind=DATE_RANGE; either may be left open-ended.
+  validFrom  DateTime? @map("valid_from") @db.Timestamptz(3)
+  validTo    DateTime? @map("valid_to") @db.Timestamptz(3)
+
+  /// 10000 = no change, 12000 = +20%, 8000 = -20%.
+  multiplierBps Int     @map("multiplier_bps")
+  active        Boolean @default(true)
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@index([tenantId, routeId])
+  @@map("fare_modifiers")
+}
+
+model PromoCode {
+  id              String    @id @default(uuid()) @db.Uuid
+  tenantId        String    @map("tenant_id") @db.Uuid
+  code            String
+  discountBps     Int       @default(0) @map("discount_bps")
+  discountCents   Int       @default(0) @map("discount_cents")
+  maxRedemptions  Int?      @map("max_redemptions")
+  redemptionCount Int       @default(0) @map("redemption_count")
+  validFrom       DateTime? @map("valid_from") @db.Timestamptz(3)
+  validTo         DateTime? @map("valid_to") @db.Timestamptz(3)
+  active          Boolean   @default(true)
+  /// Opaque reference to services/network's Route (no real FK, separate database) - when set,
+  /// this promo only applies to bookings on that specific route ("destination-specific" promo).
+  /// Null means tenant-wide, matching the existing behavior.
+  routeId         String?   @map("route_id") @db.Uuid
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@unique([tenantId, code])
+  @@map("promo_codes")
+}

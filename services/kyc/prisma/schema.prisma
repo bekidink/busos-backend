@@ -1,0 +1,106 @@
+// KYC Service - a standalone subject registry and evidence vault (PRD Section
+// 18 gap: verification was just document metadata scattered in fleet/
+// identity, with no evidence storage or consent record). A "subject" is an
+// opaque reference to a person or vehicle owned by another service - KYC
+// never duplicates that service's own data, only tracks verification state
+// and the evidence filed for it.
+
+generator client {
+  provider            = "prisma-client"
+  output              = "../src/generated/prisma"
+  moduleFormat        = "esm"
+  importFileExtension = "js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum SubjectType {
+  OPERATOR_STAFF
+  CREW
+  VEHICLE_OWNER
+
+  @@map("subject_type")
+}
+
+enum VerificationLevel {
+  UNVERIFIED
+  BASIC
+  FULL
+
+  @@map("verification_level")
+}
+
+enum VerificationStatus {
+  PENDING
+  IN_REVIEW
+  APPROVED
+  REJECTED
+  NEEDS_MORE_INFO
+
+  @@map("verification_status")
+}
+
+model KycSubject {
+  id          String      @id @default(uuid()) @db.Uuid
+  tenantId    String      @map("tenant_id") @db.Uuid
+  subjectType SubjectType @map("subject_type")
+  /// Opaque reference to the owning service's own row (identity's user, fleet's crew member/vehicle owner) - no cross-database foreign key.
+  subjectRefId String     @map("subject_ref_id") @db.Uuid
+  displayName  String      @map("display_name")
+
+  verificationLevel VerificationLevel   @default(UNVERIFIED) @map("verification_level")
+  status            VerificationStatus  @default(PENDING)
+  reviewNote        String?             @map("review_note")
+  /// Platform admin who claimed/decided this submission (opaque reference to identity's User - never a cross-database foreign key, same convention as subjectRefId).
+  reviewedByUserId String?   @map("reviewed_by_user_id") @db.Uuid
+  reviewedAt       DateTime? @map("reviewed_at") @db.Timestamptz(3)
+  consentGivenAt     DateTime?          @map("consent_given_at") @db.Timestamptz(3)
+
+  evidence     KycEvidence[]
+  reviewEvents KycReviewEvent[]
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@unique([tenantId, subjectType, subjectRefId])
+  @@map("kyc_subjects")
+}
+
+/// Append-only history of every status transition a submission goes through -
+/// the review audit trail. Kept local to this service rather than published to
+/// compliance's shared event stream, since wiring a new consumer there is out
+/// of scope for a kyc-only change; revisit if/when kyc starts publishing
+/// domain events more broadly.
+model KycReviewEvent {
+  id          String              @id @default(uuid()) @db.Uuid
+  tenantId    String              @map("tenant_id") @db.Uuid
+  subjectId   String              @map("subject_id") @db.Uuid
+  subject     KycSubject          @relation(fields: [subjectId], references: [id], onDelete: Cascade)
+  fromStatus  VerificationStatus  @map("from_status")
+  toStatus    VerificationStatus  @map("to_status")
+  /// The user (platform admin or tenant staff) who caused this transition.
+  actorUserId String              @map("actor_user_id") @db.Uuid
+  notes       String?
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@index([tenantId, subjectId])
+  @@map("kyc_review_events")
+}
+
+model KycEvidence {
+  id           String     @id @default(uuid()) @db.Uuid
+  tenantId     String     @map("tenant_id") @db.Uuid
+  subjectId    String     @map("subject_id") @db.Uuid
+  subject      KycSubject @relation(fields: [subjectId], references: [id], onDelete: Cascade)
+  documentType String     @map("document_type")
+  /// Opaque reference to a file-storage FileObject - validated to exist at upload time, not re-checked on read.
+  fileId       String     @map("file_id") @db.Uuid
+
+  uploadedAt DateTime @default(now()) @map("uploaded_at") @db.Timestamptz(3)
+
+  @@index([tenantId, subjectId])
+  @@map("kyc_evidence")
+}

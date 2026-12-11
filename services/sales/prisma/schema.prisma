@@ -24,10 +24,48 @@ model Broker {
   phone         String?
   commissionBps Int     @default(0) @map("commission_bps") // basis points, e.g. 500 = 5%
   active        Boolean @default(true)
+  /// Opaque reference to services/identity's Branch (no real FK, separate database) - which
+  /// branch/location this broker is associated with, for reporting/territory purposes only.
+  branchId      String? @map("branch_id") @db.Uuid
 
   createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
 
+  commissions BrokerCommissionLedgerEntry[]
+
   @@map("brokers")
+}
+
+enum CommissionStatus {
+  PENDING
+  PAID
+
+  @@map("commission_status")
+}
+
+/// Per-booking commission accrual for a broker-attributed sale. Distinct from
+/// the live getBrokerLedger reconciliation (computed on demand from Booking's
+/// own data): this is a persisted accrual record, recorded either by an
+/// internal hook from booking/finance when a broker-attributed sale completes,
+/// or entered manually, and tracked through to payout.
+model BrokerCommissionLedgerEntry {
+  id       String @id @default(uuid()) @db.Uuid
+  tenantId String @map("tenant_id") @db.Uuid
+  brokerId String @map("broker_id") @db.Uuid
+
+  /// Opaque reference to services/booking's Booking (no real FK, separate database).
+  bookingId       String  @map("booking_id") @db.Uuid
+  saleAmountCents Int?    @map("sale_amount_cents")
+  amountCents     Int     @map("amount_cents")
+  status          CommissionStatus @default(PENDING)
+
+  createdAt DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  paidAt    DateTime? @map("paid_at") @db.Timestamptz(3)
+
+  broker Broker @relation(fields: [brokerId], references: [id])
+
+  @@index([tenantId, brokerId, status])
+  @@index([bookingId])
+  @@map("broker_commission_ledger_entries")
 }
 
 enum AgentType {
@@ -47,8 +85,141 @@ model Agent {
   commissionBps Int       @default(0) @map("commission_bps")
   salesLimit    Int?      @map("sales_limit_cents")
   active        Boolean   @default(true)
+  /// Opaque reference to services/identity's Branch (no real FK, separate database).
+  branchId      String?   @map("branch_id") @db.Uuid
 
   createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
 
   @@map("agents")
+}
+
+// Corporate/institutional customer accounts (B2B on-account travel): a company
+// that books bus travel for its employees and pays monthly on an invoice
+// rather than per-booking. Distinct from Broker/Agent above (sellers earning
+// commission) - this is a buyer-side account with its own credit limit,
+// approved traveller roster, and invoicing cycle.
+
+enum CorporateAccountStatus {
+  PENDING
+  ACTIVE
+  CREDIT_HOLD
+  SUSPENDED
+  CLOSED
+
+  @@map("corporate_account_status")
+}
+
+/// Four-eyes approval gate (same pattern as booking's manual-refund gate - see
+/// services/booking/src/booking.service.ts REFUND_APPROVAL_THRESHOLD_CENTS and its
+/// RefundStatus.PENDING_APPROVAL): mirrors a CorporateAccount's own credit-limit-increase
+/// approval state, kept separate from CorporateAccountStatus above (which models the
+/// account's general standing, not this one pending action).
+enum CreditLimitApprovalStatus {
+  /// A credit-limit increase at or above SalesService's
+  /// CREDIT_LIMIT_INCREASE_APPROVAL_THRESHOLD_CENTS is holding here until a second staff
+  /// member (never the requester - see services/approvals) approves or rejects the open
+  /// ApprovalRequest; creditLimitCents itself is untouched until then (see
+  /// pendingCreditLimitCents below).
+  PENDING_APPROVAL
+
+  @@map("credit_limit_approval_status")
+}
+
+model CorporateAccount {
+  id       String @id @default(uuid()) @db.Uuid
+  tenantId String @map("tenant_id") @db.Uuid
+
+  companyName      String                 @map("company_name")
+  contactEmail     String?                @map("contact_email")
+  contactPhone     String?                @map("contact_phone")
+  creditLimitCents Int                    @map("credit_limit_cents")
+  status           CorporateAccountStatus @default(PENDING)
+
+  /// Set together with creditLimitApprovalStatus/creditLimitApprovalRequestId when a credit-limit
+  /// increase is parked PENDING_APPROVAL (see SalesService.updateCorporateAccount) - the amount
+  /// creditLimitCents will become once a different OWNER/ADMIN approves (see
+  /// SalesService.syncCreditLimitApprovalStatus). Null when there's no increase in flight.
+  pendingCreditLimitCents Int? @map("pending_credit_limit_cents")
+  creditLimitApprovalStatus CreditLimitApprovalStatus? @map("credit_limit_approval_status")
+  /// Opaque reference to services/approvals' own ApprovalRequest.id (no cross-database FK).
+  creditLimitApprovalRequestId String? @map("credit_limit_approval_request_id") @db.Uuid
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  travellers ApprovedTraveller[]
+  charges    CorporateBookingCharge[]
+  invoices   CorporateInvoice[]
+
+  @@index([tenantId, status])
+  @@map("corporate_accounts")
+}
+
+/// The list of individuals allowed to book travel against a corporate account.
+model ApprovedTraveller {
+  id                 String @id @default(uuid()) @db.Uuid
+  corporateAccountId String @map("corporate_account_id") @db.Uuid
+
+  name               String
+  email              String?
+  phone              String?
+  employeeReference  String? @map("employee_reference")
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  corporateAccount CorporateAccount @relation(fields: [corporateAccountId], references: [id])
+
+  @@index([corporateAccountId])
+  @@map("approved_travellers")
+}
+
+/// A single on-account charge against a corporate account for one booking.
+/// Starts uninvoiced (invoiceId null) until bundled into a CorporateInvoice.
+model CorporateBookingCharge {
+  id                 String @id @default(uuid()) @db.Uuid
+  tenantId           String @map("tenant_id") @db.Uuid
+  corporateAccountId String @map("corporate_account_id") @db.Uuid
+
+  /// Opaque reference to services/booking's Booking (no real FK, separate database).
+  bookingId   String @map("booking_id") @db.Uuid
+  amountCents Int    @map("amount_cents")
+  chargedAt   DateTime @default(now()) @map("charged_at") @db.Timestamptz(3)
+
+  invoiceId String? @map("invoice_id") @db.Uuid
+
+  corporateAccount CorporateAccount @relation(fields: [corporateAccountId], references: [id])
+  invoice          CorporateInvoice? @relation(fields: [invoiceId], references: [id])
+
+  @@index([tenantId, corporateAccountId])
+  @@index([invoiceId])
+  @@map("corporate_booking_charges")
+}
+
+enum CorporateInvoiceStatus {
+  DRAFT
+  ISSUED
+  PAID
+  OVERDUE
+
+  @@map("corporate_invoice_status")
+}
+
+model CorporateInvoice {
+  id                 String @id @default(uuid()) @db.Uuid
+  tenantId           String @map("tenant_id") @db.Uuid
+  corporateAccountId String @map("corporate_account_id") @db.Uuid
+
+  periodStart      DateTime                @map("period_start") @db.Timestamptz(3)
+  periodEnd        DateTime                @map("period_end") @db.Timestamptz(3)
+  totalAmountCents Int                     @map("total_amount_cents")
+  status           CorporateInvoiceStatus  @default(DRAFT)
+  issuedAt         DateTime?               @map("issued_at") @db.Timestamptz(3)
+  dueAt            DateTime?               @map("due_at") @db.Timestamptz(3)
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  corporateAccount CorporateAccount @relation(fields: [corporateAccountId], references: [id])
+  charges          CorporateBookingCharge[]
+
+  @@index([tenantId, corporateAccountId, status])
+  @@map("corporate_invoices")
 }

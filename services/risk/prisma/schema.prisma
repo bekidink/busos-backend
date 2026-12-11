@@ -1,0 +1,110 @@
+// Risk Service - internal reporting/analytics on booking/payment activity patterns. Read-only
+// counting and staff annotation only: it records how often certain patterns occur (e.g. many
+// bookings from the same device within an hour) and lets staff bundle/annotate what they've
+// looked into. It never blocks, rejects, or alters any other service's request - callers that
+// report an activity (ActivityObservationService.record) always get a success response back,
+// the "tier" is purely informational for a human reviewer to act on or ignore.
+
+generator client {
+  provider            = "prisma-client"
+  output              = "../src/generated/prisma"
+  moduleFormat        = "esm"
+  importFileExtension = "js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum ActivityTier {
+  LOW
+  MEDIUM
+  HIGH
+
+  @@map("activity_tier")
+}
+
+enum ReviewNoteStatus {
+  OPEN
+  UNDER_REVIEW
+  RESOLVED_ACTION_TAKEN
+  RESOLVED_NO_ACTION
+  CLOSED
+
+  @@map("review_note_status")
+}
+
+/// A configured count+window pair for one metric. `tenantId` null = platform-wide default,
+/// only manageable by a tenant-less superadmin session (`isSuperAdmin && !tenantId` convention -
+/// see ActivityRuleService.scopeFor). A tenant with no rule of its own for a metricKey falls
+/// back to the matching platform-default rule, same fallback pattern as finance's TaxJurisdiction.
+model ActivityRule {
+  id        String  @id @default(uuid()) @db.Uuid
+  tenantId  String? @map("tenant_id") @db.Uuid
+  metricKey String  @map("metric_key")
+
+  threshold     Int @map("threshold")
+  windowMinutes Int @map("window_minutes")
+
+  isActive  Boolean  @default(true) @map("is_active")
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  observations ActivityObservation[]
+
+  @@index([tenantId, metricKey, isActive])
+  @@map("activity_rules")
+}
+
+/// Append-only count record. One row is written per `/activity-observations/record` call
+/// (see ActivityObservationService.record) so later calls can count how many occurred for the
+/// same metricKey+subject within a rule's window - never updated or deleted.
+model ActivityObservation {
+  id         String  @id @default(uuid()) @db.Uuid
+  tenantId   String  @map("tenant_id") @db.Uuid
+  ruleId     String? @map("rule_id") @db.Uuid
+  metricKey  String  @map("metric_key")
+  subjectType String @map("subject_type")
+  subjectId   String @map("subject_id")
+
+  /// Context explaining the count, e.g. { "count": 4, "windowMinutes": 60 }. Opaque JSON, not
+  /// queried on - purely for a human reviewing the observation later.
+  details Json
+
+  tier       ActivityTier @map("tier")
+  occurredAt DateTime     @default(now()) @map("occurred_at") @db.Timestamptz(3)
+
+  rule          ActivityRule?            @relation(fields: [ruleId], references: [id])
+  reviewNoteLinks ReviewNoteObservation[]
+
+  @@index([tenantId, metricKey, subjectType, subjectId, occurredAt])
+  @@index([tenantId, tier])
+  @@map("activity_observations")
+}
+
+/// A free-form staff annotation bundling one or more observations worth having looked at.
+model ReviewNote {
+  id               String           @id @default(uuid()) @db.Uuid
+  tenantId         String           @map("tenant_id") @db.Uuid
+  status           ReviewNoteStatus @default(OPEN)
+  assignedToUserId String?          @map("assigned_to_user_id") @db.Uuid
+  notes            String?
+
+  createdAt DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  closedAt  DateTime? @map("closed_at") @db.Timestamptz(3)
+
+  observations ReviewNoteObservation[]
+
+  @@index([tenantId, status])
+  @@map("review_notes")
+}
+
+model ReviewNoteObservation {
+  reviewNoteId  String @map("review_note_id") @db.Uuid
+  observationId String @map("observation_id") @db.Uuid
+
+  reviewNote  ReviewNote          @relation(fields: [reviewNoteId], references: [id], onDelete: Cascade)
+  observation ActivityObservation @relation(fields: [observationId], references: [id])
+
+  @@id([reviewNoteId, observationId])
+  @@map("review_note_observations")
+}

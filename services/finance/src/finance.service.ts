@@ -1,22 +1,30 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Logger } from '@nestjs/common';
 import { badRequest, emitEvent, notFound } from '@busos/common';
 
 import { PrismaService } from './prisma.service.js';
 import { PeersService } from './peers.service.js';
+import { JournalPostingService } from './ledger/journal-posting.service.js';
 import type {
   CloseCashierSessionDto,
   CreatePayoutDto,
   CreateSettlementDto,
-  CreateTenantInvoiceDto,
+  ListFinanceBookingsDto,
+  ListFinanceRefundsDto,
   MarkPayoutPaidDto,
   OpenCashierSessionDto,
 } from './finance.dto.js';
 
+/** Rounding/timing noise below this is not worth flagging as a reconciliation discrepancy. */
+const DISCREPANCY_THRESHOLD_CENTS = 100;
+
 @Injectable()
 export class FinanceService {
+  private readonly logger = new Logger(FinanceService.name);
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly peers: PeersService,
+    private readonly journalPosting: JournalPostingService,
   ) {}
 
   // ---- Cashier sessions (Release 1: cash closing) ----
@@ -48,8 +56,8 @@ export class FinanceService {
     const expectedCashCents = session.openingFloatCents + cashCaptured;
     const varianceCents = dto.closingCashCents - expectedCashCents;
 
-    return this.prisma.$transaction(async (tx) => {
-      const closed = await tx.cashierSession.update({
+    const closed = await this.prisma.$transaction(async (tx) => {
+      const updated = await tx.cashierSession.update({
         where: { id: sessionId },
         data: { status: 'CLOSED', closingCashCents: dto.closingCashCents, expectedCashCents, varianceCents, closedAt },
       });
@@ -59,13 +67,58 @@ export class FinanceService {
         branchId: session.branchId,
         varianceCents,
       });
-      return closed;
+      return updated;
     });
+
+    // Ledger integration (additive, proof-of-integration for the new double-entry layer):
+    // post Cash (debit) / Ticket Revenue (credit) for the cash actually captured this session,
+    // i.e. `cashCaptured` above (payment records in the window) - NOT `dto.closingCashCents`,
+    // which is the physically-counted drawer total and so also includes the opening float and
+    // any counting variance, neither of which is revenue.
+    //
+    // Deliberately posted AFTER the cashier-session transaction commits, and wrapped so a
+    // failure here is only logged, never thrown: the existing cashier-close flow (above) is a
+    // well-established, must-keep-working path, and the ledger is new and additive. A bug in
+    // posting must not be able to block a cashier from closing out their till. Any journal that
+    // fails to post here can be posted later (e.g. a backfill job) once the cause is fixed -
+    // posting is idempotent on (sourceType, sourceReference), so a retry is always safe.
+    if (cashCaptured > 0) {
+      try {
+        await this.journalPosting.postJournal(tenantId, {
+          effectiveDate: closedAt,
+          sourceType: 'cashier_session',
+          sourceReference: sessionId,
+          lines: [
+            { accountCode: '1000', debitCents: cashCaptured, description: 'Cashier session close - cash collected' },
+            { accountCode: '4000', creditCents: cashCaptured, description: 'Cashier session close - ticket revenue' },
+          ],
+        });
+      } catch (err) {
+        this.logger.error(
+          `Failed to post ledger journal for cashier session ${sessionId} close (cashCaptured=${cashCaptured}); cashier-close itself still succeeded.`,
+          err instanceof Error ? err.stack : String(err),
+        );
+      }
+    }
+
+    return closed;
   }
 
-  listSessions(tenantId: string, filters: { branchId?: string; status?: 'OPEN' | 'CLOSED' }) {
+  /** `from`/`to` are optional and additive (backs analytics-service's cashier-variance report via
+   * the new `GET /internal/reporting/cashier-sessions` below) - the existing `GET
+   * /cashier-sessions` listing passed no date filter before, so this doesn't change its behavior. */
+  listSessions(tenantId: string, filters: { branchId?: string; status?: 'OPEN' | 'CLOSED'; from?: string; to?: string }) {
+    const openedAt: { gte?: Date; lte?: Date } = {};
+    if (filters.from) openedAt.gte = new Date(filters.from);
+    if (filters.to) openedAt.lte = new Date(filters.to);
+
     return this.prisma.cashierSession.findMany({
-      where: { tenantId, branchId: filters.branchId, status: filters.status },
+      where: {
+        tenantId,
+        branchId: filters.branchId,
+        status: filters.status,
+        ...(filters.from || filters.to ? { openedAt } : {}),
+      },
       orderBy: { openedAt: 'desc' },
     });
   }
@@ -153,24 +206,6 @@ export class FinanceService {
     });
   }
 
-  // ---- Tenant billing (the platform's own SaaS fee on the operator) ----
-
-  createTenantInvoice(tenantId: string, dto: CreateTenantInvoiceDto) {
-    return this.prisma.tenantInvoice.create({
-      data: { tenantId, periodStart: new Date(dto.periodStart), periodEnd: new Date(dto.periodEnd), amountCents: dto.amountCents },
-    });
-  }
-
-  listTenantInvoices(tenantId: string) {
-    return this.prisma.tenantInvoice.findMany({ where: { tenantId }, orderBy: { periodStart: 'desc' } });
-  }
-
-  async markInvoicePaid(tenantId: string, invoiceId: string) {
-    const invoice = await this.prisma.tenantInvoice.findFirst({ where: { id: invoiceId, tenantId } });
-    if (!invoice) throw notFound('Invoice');
-    return this.prisma.tenantInvoice.update({ where: { id: invoiceId }, data: { status: 'PAID', paidAt: new Date() } });
-  }
-
   // ---- Reporting ----
 
   /** Revenue for a period, broken down by payment method and by branch. */
@@ -188,5 +223,90 @@ export class FinanceService {
     }
 
     return { from: filters.from, to: filters.to, totalCents, transactionCount: payments.length, byMethod, byBranch };
+  }
+
+  /** `GET /finance/bookings` - filterable booking listing. Bookings live in booking-service's
+   * own DB, so this delegates to its internal reporting endpoint (mirrors how getRevenueReport
+   * above delegates to payment-service for payment data). */
+  listBookingsReport(tenantId: string, filters: ListFinanceBookingsDto) {
+    return this.peers.listBookingsForReport(tenantId, {
+      branchId: filters.branchId,
+      routeId: filters.routeId,
+      dateFrom: filters.dateFrom,
+      dateTo: filters.dateTo,
+      name: filters.name,
+      page: filters.page,
+      limit: filters.limit,
+    });
+  }
+
+  /** `GET /finance/refunds` - cross-booking refund management view, with bearer totals so
+   * CUSTOMER/PLATFORM/TENANT attribution is directly reportable. */
+  async listFinanceRefunds(tenantId: string, filters: ListFinanceRefundsDto) {
+    const refunds = await this.peers.listRefunds(tenantId, {
+      status: filters.status,
+      branchId: filters.branchId,
+      from: filters.dateFrom,
+      to: filters.dateTo,
+    });
+    const totalsByBearer: Record<string, number> = {};
+    let totalAmountCents = 0;
+    for (const r of refunds) {
+      totalAmountCents += r.amountCents;
+      totalsByBearer[r.bearer] = (totalsByBearer[r.bearer] ?? 0) + r.amountCents;
+    }
+    return { items: refunds, summary: { count: refunds.length, totalAmountCents, totalsByBearer } };
+  }
+
+  /**
+   * `GET /finance/reconciliation` - cross-references expected revenue (CONFIRMED bookings,
+   * net of refunds owed/paid in the period) against what payment-service actually captured,
+   * and flags a discrepancy when they diverge by more than rounding noise. Also breaks down
+   * refunds by who bears them (CUSTOMER/PLATFORM/TENANT), so a tenant-absorbed refund showing
+   * up as "missing" revenue is distinguishable from an unexplained shortfall.
+   */
+  async getReconciliationReport(tenantId: string, filters: { dateFrom: string; dateTo: string; branchId?: string }) {
+    const [payments, bookingsPage, refunds] = await Promise.all([
+      this.peers.listPayments(tenantId, { branchId: filters.branchId, from: filters.dateFrom, to: filters.dateTo }),
+      this.peers.listBookingsForReport(tenantId, {
+        branchId: filters.branchId,
+        dateFrom: filters.dateFrom,
+        dateTo: filters.dateTo,
+        page: 1,
+        limit: 1000,
+      }),
+      this.peers.listRefunds(tenantId, { branchId: filters.branchId, from: filters.dateFrom, to: filters.dateTo }),
+    ]);
+
+    const actualCapturedCents = payments.reduce((sum, p) => sum + p.amountCents, 0);
+    const confirmedBookings = bookingsPage.items.filter((b) => b.status === 'CONFIRMED');
+    const expectedRevenueCents = confirmedBookings.reduce((sum, b) => sum + b.totalAmountCents, 0);
+
+    const refundedCents = refunds.reduce((sum, r) => sum + r.amountCents, 0);
+    const refundsByBearer: Record<string, number> = {};
+    for (const r of refunds) refundsByBearer[r.bearer] = (refundsByBearer[r.bearer] ?? 0) + r.amountCents;
+
+    const netExpectedCents = expectedRevenueCents - refundedCents;
+    const varianceCents = actualCapturedCents - netExpectedCents;
+
+    return {
+      from: filters.dateFrom,
+      to: filters.dateTo,
+      branchId: filters.branchId ?? null,
+      expectedRevenueCents,
+      refundedCents,
+      netExpectedCents,
+      actualCapturedCents,
+      varianceCents,
+      hasDiscrepancy: Math.abs(varianceCents) > DISCREPANCY_THRESHOLD_CENTS,
+      bookingCount: confirmedBookings.length,
+      paymentCount: payments.length,
+      refundCount: refunds.length,
+      refundsByBearer,
+      // bookingsPage.meta.total may exceed what was scanned if there are more than 1000
+      // confirmed+non-confirmed bookings in the window - surfaced so a caller can tell.
+      bookingsScanned: bookingsPage.items.length,
+      bookingsTotalInWindow: bookingsPage.meta.total,
+    };
   }
 }

@@ -7,6 +7,7 @@ import type { AuthUser, ServiceCaller } from './token-verifier.js';
 export const IS_PUBLIC_KEY = 'busos:public';
 export const INTERNAL_CALLERS_KEY = 'busos:internal-callers';
 export const ROLES_KEY = 'busos:roles';
+export const ALLOW_GUEST_KEY = 'busos:allow-guest';
 
 /** Opts a route out of the global AuthGuard. Everything is authenticated by default. */
 export const Public = () => SetMetadata(IS_PUBLIC_KEY, true);
@@ -26,6 +27,14 @@ export const Internal = (...allowedServices: string[]) => {
 
 /** Restricts a route to specific tenant staff roles (superadmin always passes). */
 export const Roles = (...roles: MembershipRole[]) => SetMetadata(ROLES_KEY, roles);
+
+/**
+ * Opts a route in to guest (passenger self-service) tokens, bypassing any
+ * `@Roles` check for them. Every other route rejects a guest token outright,
+ * even one with no `@Roles` at all - guests are allow-listed, never
+ * implicitly admitted the way "any staff role" reads are.
+ */
+export const AllowGuest = () => SetMetadata(ALLOW_GUEST_KEY, true);
 
 /** The authenticated user resolved by AuthGuard. */
 export const CurrentUser = createParamDecorator(

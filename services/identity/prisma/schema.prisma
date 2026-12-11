@@ -30,8 +30,16 @@ model Tenant {
   createdAt DateTime     @default(now()) @map("created_at") @db.Timestamptz(3)
   updatedAt DateTime     @updatedAt @map("updated_at") @db.Timestamptz(3)
 
-  branches    Branch[]
-  memberships Membership[]
+  branches        Branch[]
+  memberships     Membership[]
+  rolePermissions RolePermission[]
+  operatorGroups  OperatorGroup[]
+  legalEntities   LegalEntity[]
+  brands          Brand[]
+  departments     Department[]
+  devices         Device[]
+  ssoProviders    SsoProvider[]
+  ssoLoginAttempts SsoLoginAttempt[]
 
   @@map("tenants")
 }
@@ -45,14 +53,101 @@ model Branch {
   code    String
   city    String?
   address String?
+  /// Soft-delete flag: other services (finance cashier sessions, fleet vehicle
+  /// assignments, etc.) store a bare branchId with no cross-service FK, so a
+  /// hard delete here would silently orphan those references. "Deleting" a
+  /// branch just deactivates it instead.
+  active  Boolean @default(true)
+
+  /// Optional link to the legal entity that operates this branch - additive, nullable
+  /// so existing branches with no assigned legal entity keep working unchanged.
+  legalEntityId String?      @map("legal_entity_id") @db.Uuid
+  legalEntity   LegalEntity? @relation(fields: [legalEntityId], references: [id])
 
   memberships Membership[]
+  departments Department[]
 
   createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
   updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
 
   @@unique([tenantId, code])
   @@map("branches")
+}
+
+/// Plain reference data: a label used to group legal entities for reporting purposes
+/// (e.g. a multi-brand operator grouping several registered companies under one
+/// umbrella). No behavior attached - CRUD only, same spirit as Branch.
+model OperatorGroup {
+  id          String  @id @default(uuid()) @db.Uuid
+  tenantId    String  @map("tenant_id") @db.Uuid
+  tenant      Tenant  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  name        String
+  description String?
+
+  legalEntities LegalEntity[]
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@map("operator_groups")
+}
+
+/// A registered company/legal entity owned by the tenant, optionally grouped under an
+/// OperatorGroup. Reference data for org-chart/reporting purposes - no banking
+/// integration; bankAccountRef is just a free-text note for the tenant's own bookkeeping.
+model LegalEntity {
+  id              String         @id @default(uuid()) @db.Uuid
+  tenantId        String         @map("tenant_id") @db.Uuid
+  tenant          Tenant         @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  operatorGroupId String?        @map("operator_group_id") @db.Uuid
+  operatorGroup   OperatorGroup? @relation(fields: [operatorGroupId], references: [id])
+
+  name               String
+  registrationNumber String? @map("registration_number")
+  taxId              String? @map("tax_id")
+  /// Free-text reference string for the tenant's own bookkeeping - no banking integration.
+  bankAccountRef     String? @map("bank_account_ref")
+
+  brands   Brand[]
+  branches Branch[]
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@map("legal_entities")
+}
+
+/// A customer-facing brand name, optionally tied to one of the tenant's legal entities.
+model Brand {
+  id            String       @id @default(uuid()) @db.Uuid
+  tenantId      String       @map("tenant_id") @db.Uuid
+  tenant        Tenant       @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  legalEntityId String?      @map("legal_entity_id") @db.Uuid
+  legalEntity   LegalEntity? @relation(fields: [legalEntityId], references: [id])
+
+  name String
+  /// References file-storage's FileObject.id by UUID - no hard cross-service FK
+  /// (file-storage is a separate service/database), same pattern as other
+  /// cross-service bare-id references in this codebase (e.g. Branch's use by
+  /// finance/fleet).
+  logoFileId String? @map("logo_file_id") @db.Uuid
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@map("brands")
+}
+
+/// Organizational department, optionally scoped to one branch.
+model Department {
+  id       String  @id @default(uuid()) @db.Uuid
+  tenantId String  @map("tenant_id") @db.Uuid
+  tenant   Tenant  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  branchId String? @map("branch_id") @db.Uuid
+  branch   Branch? @relation(fields: [branchId], references: [id])
+
+  name String
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@map("departments")
 }
 
 model User {
@@ -62,14 +157,29 @@ model User {
   passwordHash String  @map("password_hash")
   fullName     String  @map("full_name")
   isSuperAdmin Boolean @default(false) @map("is_super_admin")
+  /// Tenant-less platform staff role (support, finance, KYC review, billing, or the
+  /// platform super-admin itself). Independent of `isSuperAdmin`, which remains the
+  /// actual auth-bypass flag; see role-permissions catalog in platform/platform-roles.ts.
+  platformRole PlatformRole? @map("platform_role")
 
   memberships Membership[]
   sessions    Session[]
+  devices     Device[]
 
   createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
   updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
 
   @@map("users")
+}
+
+enum PlatformRole {
+  PLATFORM_SUPER_ADMIN
+  PLATFORM_SUPPORT
+  PLATFORM_FINANCE
+  PLATFORM_KYC_REVIEWER
+  PLATFORM_BILLING
+
+  @@map("platform_role")
 }
 
 enum MembershipRole {
@@ -123,11 +233,194 @@ model Session {
   tokenHash String    @map("token_hash")
   expiresAt DateTime  @map("expires_at") @db.Timestamptz(3)
   revokedAt DateTime? @map("revoked_at") @db.Timestamptz(3)
+  /// Doubles as the "device info" shown in session management UIs - set from the
+  /// request's User-Agent header at login/refresh time.
   userAgent String?   @map("user_agent")
   ipAddress String?   @map("ip_address")
+  /// Bumped on refresh and at issue time; lets session-management views show which
+  /// device/session was last active, distinct from `revokedAt`/`updatedAt` churn.
+  lastSeenAt DateTime? @map("last_seen_at") @db.Timestamptz(3)
 
   createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
   updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
 
   @@map("sessions")
+}
+
+enum DeviceStatus {
+  ACTIVE
+  REVOKED
+
+  @@map("device_status")
+}
+
+/// Lightweight device registry: an inventory of physical devices (counter terminals,
+/// driver/conductor phones, agent tablets) known to a tenant, so staff can see what's
+/// enrolled and revoke a lost/stolen one. Foundation/registry only for now - this is
+/// NOT wired into the JWT/session auth-guard pipeline (a revoked device's already-issued
+/// tokens keep working until they expire/refresh as normal); enforcing device status on
+/// every authenticated request is a natural follow-up, deliberately out of scope here.
+/// `deviceIdentifier` is a client-generated unique id (e.g. a UUID) the app itself
+/// generates and persists locally - not derived from anything server-side.
+model Device {
+  id       String @id @default(uuid()) @db.Uuid
+  tenantId String @map("tenant_id") @db.Uuid
+  tenant   Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  /// The staff member primarily associated with this device - nullable, since a device
+  /// (e.g. a shared counter terminal) may not belong to any one specific person.
+  userId String? @map("user_id") @db.Uuid
+  user   User?   @relation(fields: [userId], references: [id])
+
+  deviceIdentifier String       @map("device_identifier")
+  label            String?
+  platform         String?
+  appVersion       String?      @map("app_version")
+  lastSyncAt       DateTime?    @map("last_sync_at") @db.Timestamptz(3)
+  status           DeviceStatus @default(ACTIVE)
+
+  enrolledAt DateTime  @default(now()) @map("enrolled_at") @db.Timestamptz(3)
+  revokedAt  DateTime? @map("revoked_at") @db.Timestamptz(3)
+
+  /// The highest client `sequence` this device has successfully pushed through the sync journal
+  /// (see SyncCommand) - null until its first push. Additive to the pre-existing enroll/revoke
+  /// registry above; unrelated to `lastSyncAt`, which the older sync-ping endpoint already owns.
+  lastSyncSequence Int? @map("last_sync_sequence")
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  syncCommands SyncCommand[]
+
+  @@unique([tenantId, deviceIdentifier])
+  @@map("devices")
+}
+
+enum SyncCommandStatus {
+  PENDING
+  ACCEPTED
+  DUPLICATE
+  OUT_OF_SEQUENCE
+
+  @@map("sync_command_status")
+}
+
+/// An append-only journal entry for one locally-queued action a device pushes once it
+/// reconnects. Idempotent on (deviceId, clientCommandId) - replaying the same push (e.g. after a
+/// dropped response) never reprocesses a command, it just echoes back the original outcome.
+/// Only `commandType: "PING"` has a real effect today (bumps Device.lastSeenAt/lastSyncSequence);
+/// every other commandType is still durably recorded as ACCEPTED with a resultDetail noting it's
+/// not yet wired to real business logic - see DeviceSyncService.push. Real command execution for
+/// other domains (e.g. offline seat holds) is a deliberate follow-up, out of scope here.
+model SyncCommand {
+  id       String @id @default(uuid()) @db.Uuid
+  tenantId String @map("tenant_id") @db.Uuid
+
+  deviceId String @map("device_id") @db.Uuid
+  device   Device @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+
+  /// Client-generated, used for idempotency together with deviceId.
+  clientCommandId String @map("client_command_id")
+  /// The device's own monotonic per-device counter. Must arrive as exactly
+  /// `Device.lastSyncSequence + 1` to be processed - see DeviceSyncService.push.
+  sequence Int
+
+  commandType String @map("command_type")
+  payload     Json
+
+  status SyncCommandStatus @default(PENDING)
+  /// Outcome detail - e.g. the expected-vs-received sequence on OUT_OF_SEQUENCE, or a note that
+  /// a non-PING commandType was recorded but not yet executed.
+  resultDetail Json? @map("result_detail")
+
+  serverAcknowledgedAt DateTime @default(now()) @map("server_acknowledged_at") @db.Timestamptz(3)
+
+  @@unique([deviceId, clientCommandId])
+  @@index([deviceId, sequence])
+  @@map("sync_commands")
+}
+
+enum SsoLoginAttemptOutcome {
+  INITIATED
+  SUCCEEDED
+  FAILED_DOMAIN_MISMATCH
+  FAILED_PROVIDER_ERROR
+
+  @@map("sso_login_attempt_outcome")
+}
+
+/// Enterprise tenant-scoped OIDC identity-provider registration (Okta/Azure AD/Google Workspace/etc).
+/// Lets a tenant's staff log in via their company IdP instead of a BusOS password. Generic OIDC
+/// only (no SAML) - see `services/identity/src/sso` for the authorization-code-flow login/callback
+/// routes that consume this configuration.
+model SsoProvider {
+  id       String @id @default(uuid()) @db.Uuid
+  tenantId String @map("tenant_id") @db.Uuid
+  tenant   Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  /// Just "oidc" for now (see model doc comment) - kept as a free string rather than an enum so a
+  /// future SAML/other-protocol addition doesn't require a migration to widen it.
+  providerType String  @default("oidc") @map("provider_type")
+  displayName  String  @map("display_name")
+  issuerUrl    String  @map("issuer_url")
+  clientId     String  @map("client_id")
+  /// TODO(security): stored as plain text for this task. There is no existing reusable
+  /// encrypt-at-rest helper in this codebase (PartnerCredential, the nearest analog, only ever
+  /// stores a one-way hash of a machine-generated API key - not applicable here, since this value
+  /// must be recovered in cleartext to call the IdP's token endpoint). Adding a new symmetric
+  /// encryption-at-rest scheme (e.g. envelope encryption with a KMS-held key) is out of scope for
+  /// this change; production use of this table requires that before go-live. Regardless of
+  /// storage, this field must never be included in any read/list response - see `SAFE_SELECT`
+  /// in `sso-provider.service.ts`.
+  clientSecret String  @map("client_secret")
+  isActive     Boolean @default(true) @map("is_active")
+  /// e.g. "acme.com" - any verified-email login against this provider ending in
+  /// "@<this domain>" may just-in-time provision a new tenant user on first SSO login.
+  /// Null disables JIT provisioning entirely (only pre-existing members may use this provider).
+  autoProvisionDomain String? @map("auto_provision_domain")
+
+  loginAttempts SsoLoginAttempt[]
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@map("sso_providers")
+}
+
+/// Append-only audit log of every SSO login attempt, from the initial redirect through the
+/// callback's outcome. Never updated/deleted except to flip `outcome` once, from INITIATED to a
+/// terminal value (see `SsoAuthService.finishAttempt`) - this also doubles as the callback's
+/// replay guard: a `state` value can only ever move its attempt row out of INITIATED once.
+model SsoLoginAttempt {
+  id            String      @id @default(uuid()) @db.Uuid
+  tenantId      String      @map("tenant_id") @db.Uuid
+  tenant        Tenant      @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  ssoProviderId String      @map("sso_provider_id") @db.Uuid
+  ssoProvider   SsoProvider @relation(fields: [ssoProviderId], references: [id], onDelete: Cascade)
+
+  /// Not known at INITIATED time (the IdP hasn't responded yet) - filled in once the callback
+  /// decodes the ID token, even on a failed attempt, for audit/support purposes.
+  email   String?
+  outcome SsoLoginAttemptOutcome @default(INITIATED)
+  detail  String?
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@map("sso_login_attempts")
+}
+
+/// Tenant-customizable fine-grained permissions layered on top of the fixed MembershipRole
+/// enum - e.g. tenant A may let DISPATCHER manage pricing while tenant B doesn't. `permission`
+/// is a plain string validated against a fixed catalog in code (see role-permissions.ts) rather
+/// than a Prisma enum, so the catalog can grow without a migration each time.
+model RolePermission {
+  id         String         @id @default(uuid()) @db.Uuid
+  tenantId   String         @map("tenant_id") @db.Uuid
+  tenant     Tenant         @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  role       MembershipRole
+  permission String
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@unique([tenantId, role, permission])
+  @@map("role_permissions")
 }

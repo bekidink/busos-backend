@@ -47,6 +47,8 @@ model Payment {
   method      PaymentMethod
   status      PaymentStatus @default(PENDING)
   reference   String?
+  /// Set for TELEBIRR/CARD only - the id the gateway's webhook callback identifies this payment by.
+  gatewayReference String?  @unique @map("gateway_reference")
   capturedAt  DateTime?     @map("captured_at") @db.Timestamptz(3)
   refundedAt  DateTime?     @map("refunded_at") @db.Timestamptz(3)
   refundReason String?      @map("refund_reason")
@@ -56,4 +58,115 @@ model Payment {
   @@index([tenantId, tripId])
   @@index([tenantId, branchId, capturedAt])
   @@map("payments")
+}
+
+// --- Additive, parallel to the flat Payment model above --------------------------------------
+//
+// PaymentIntent/PaymentAttempt/Chargeback model a (future) multi-attempt payment flow without
+// touching anything above: the legacy Payment model, its columns, and every existing endpoint
+// that creates/reads/refunds it keep working byte-for-byte unchanged. Nothing here is read or
+// written by the existing createPayment/refundPayment/listForBooking/listForReconciliation paths.
+
+enum PaymentIntentStatus {
+  CREATED
+  REQUIRES_ACTION
+  SUCCEEDED
+  FAILED
+  CANCELLED
+
+  @@map("payment_intent_status")
+}
+
+enum PaymentAttemptStatus {
+  PENDING
+  SUCCEEDED
+  FAILED
+  TIMED_OUT
+
+  @@map("payment_attempt_status")
+}
+
+enum ChargebackStatus {
+  OPENED
+  EVIDENCE_SUBMITTED
+  WON
+  LOST
+
+  @@map("chargeback_status")
+}
+
+model PaymentIntent {
+  id       String @id @default(uuid()) @db.Uuid
+  tenantId String @map("tenant_id") @db.Uuid
+  /// Opaque reference to Booking's own Booking.id (no cross-database foreign key) - nullable,
+  /// unlike the legacy Payment.bookingId, since an intent may be created ahead of/without a
+  /// booking.
+  bookingId String? @map("booking_id") @db.Uuid
+
+  amountCents Int                 @map("amount_cents")
+  currency    String
+  status      PaymentIntentStatus @default(CREATED)
+
+  /// Unique per tenant (not globally) so two tenants can safely reuse the same client-generated key.
+  idempotencyKey String @map("idempotency_key")
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  attempts    PaymentAttempt[]
+  chargebacks Chargeback[]
+
+  @@unique([tenantId, idempotencyKey])
+  @@index([tenantId, status])
+  @@map("payment_intents")
+}
+
+model PaymentAttempt {
+  id              String        @id @default(uuid()) @db.Uuid
+  paymentIntentId String        @map("payment_intent_id") @db.Uuid
+  paymentIntent   PaymentIntent @relation(fields: [paymentIntentId], references: [id])
+
+  /// Reuses the exact same provider values as the legacy Payment.method (PaymentMethod) -
+  /// deliberately not a new enum, so this can never drift from what the gateway actually supports.
+  provider          PaymentMethod
+  providerReference String?              @map("provider_reference")
+  status            PaymentAttemptStatus @default(PENDING)
+  /// Whatever the provider returned, stored as-is. Known simplification: this does NOT scrub
+  /// arbitrary PCI-shaped fields beyond what the service layer cheaply detects (obvious
+  /// card-number-shaped strings) - see recordAttempt()'s redactCardLikeStrings in
+  /// payment-intent.service.ts. Real provider payloads should never contain a raw PAN anyway.
+  rawResponseSnapshot Json? @map("raw_response_snapshot")
+
+  attemptedAt DateTime  @default(now()) @map("attempted_at") @db.Timestamptz(3)
+  respondedAt DateTime? @map("responded_at") @db.Timestamptz(3)
+
+  @@index([paymentIntentId])
+  @@index([providerReference])
+  @@map("payment_attempts")
+}
+
+model Chargeback {
+  id       String @id @default(uuid()) @db.Uuid
+  tenantId String @map("tenant_id") @db.Uuid
+
+  /// Exactly one of these two is set - a chargeback attaches to either a new-flow PaymentIntent
+  /// or a legacy flat Payment, never both and never neither (enforced in service code, not the
+  /// DB, to avoid adding any constraint touching the existing payments table).
+  paymentIntentId String?        @map("payment_intent_id") @db.Uuid
+  paymentIntent   PaymentIntent? @relation(fields: [paymentIntentId], references: [id])
+  /// Opaque reference to the legacy Payment.id above - deliberately not a Prisma relation, so
+  /// this addition never requires touching the existing Payment model to add an inverse field.
+  legacyPaymentId String? @map("legacy_payment_id") @db.Uuid
+
+  reason      String
+  amountCents Int              @map("amount_cents")
+  status      ChargebackStatus @default(OPENED)
+
+  openedAt   DateTime  @default(now()) @map("opened_at") @db.Timestamptz(3)
+  resolvedAt DateTime? @map("resolved_at") @db.Timestamptz(3)
+
+  @@index([tenantId])
+  @@index([paymentIntentId])
+  @@index([legacyPaymentId])
+  @@map("chargebacks")
 }

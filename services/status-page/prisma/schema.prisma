@@ -1,0 +1,147 @@
+// Status Page Service - a standard public "is BusOS up" operational status page
+// (status.github.com / status.stripe.com pattern): per-component health, incident
+// reports with timelines, and announced maintenance windows.
+//
+// Deliberately platform-wide, NOT tenant-scoped: BusOS infrastructure health (is the
+// booking service up, is payment up, ...) is the same fact for every tenant, so no
+// model in this schema carries a tenantId. This is the one service in the repo where
+// that's correct rather than a bug - every other service's models are per-tenant.
+
+generator client {
+  provider            = "prisma-client"
+  output              = "../src/generated/prisma"
+  moduleFormat        = "esm"
+  importFileExtension = "js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum IncidentStatus {
+  INVESTIGATING
+  IDENTIFIED
+  MONITORING
+  RESOLVED
+
+  @@map("incident_status")
+}
+
+enum IncidentImpact {
+  NONE
+  MINOR
+  MAJOR
+  CRITICAL
+
+  @@map("incident_impact")
+}
+
+enum MaintenanceWindowStatus {
+  SCHEDULED
+  IN_PROGRESS
+  COMPLETED
+  CANCELLED
+
+  @@map("maintenance_window_status")
+}
+
+/// A customer-facing component of the platform (e.g. "Booking", "Payments", "Identity") -
+/// a human-friendly label distinct from the raw internal service slug it tracks. Live health
+/// for a component is never stored here: it's fetched on read, straight from
+/// `internalServiceKey`'s own `/health/ready` (the same per-service health endpoint
+/// apps/gateway's own `/health/ready` aggregation already polls - see ComponentHealthService).
+model ServiceComponent {
+  id String @id @default(uuid()) @db.Uuid
+
+  name String
+
+  /// Matches a `ServiceName` from @busos/contracts' SERVICES table (e.g. "booking", "payment"),
+  /// i.e. the same key apps/gateway's upstream map and `/health/ready` aggregation use for this
+  /// service. Not a Prisma enum: new services are added to the contracts table independently of
+  /// this service's deploys.
+  internalServiceKey String @unique @map("internal_service_key")
+
+  displayOrder Int @default(0) @map("display_order")
+
+  /// Lets staff hide internal-only services (e.g. search, integration) from the public page
+  /// while still tracking them here for internal/admin visibility.
+  isPubliclyListed Boolean @default(true) @map("is_publicly_listed")
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@index([isPubliclyListed, displayOrder])
+  @@map("service_components")
+}
+
+/// An incident report plus its timeline of follow-up updates (IncidentUpdate) - the standard
+/// status-page pattern. `affectedComponentIds` is a plain string array of ServiceComponent ids
+/// rather than a join table: there's no need to query "which incidents affect component X" from
+/// the component side, only to render "which components does this incident list" from the
+/// incident side, so the extra join table would add nothing.
+model IncidentReport {
+  id String @id @default(uuid()) @db.Uuid
+
+  title  String
+  status IncidentStatus @default(INVESTIGATING)
+  impact IncidentImpact @default(MINOR)
+
+  affectedComponentIds String[] @map("affected_component_ids")
+
+  startedAt  DateTime  @map("started_at") @db.Timestamptz(3)
+  resolvedAt DateTime? @map("resolved_at") @db.Timestamptz(3)
+
+  /// Platform staff who filed the report. Nullable: an incident may be filed by an automated
+  /// monitor/on-call process with no human user id to attribute it to.
+  createdByUserId String? @map("created_by_user_id") @db.Uuid
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  updates IncidentUpdate[]
+
+  @@index([status, startedAt])
+  @@map("incident_reports")
+}
+
+/// One timeline entry on an incident ("we've identified the cause", "fix is rolling out",
+/// "resolved"). `status` is a snapshot of IncidentReport.status as of this update, not a live
+/// FK-derived value - posting a new update is what actually advances the parent incident's
+/// status (see IncidentService.postUpdate).
+model IncidentUpdate {
+  id String @id @default(uuid()) @db.Uuid
+
+  incidentId String         @map("incident_id") @db.Uuid
+  incident   IncidentReport @relation(fields: [incidentId], references: [id], onDelete: Cascade)
+
+  message String
+  status  IncidentStatus
+
+  postedAt DateTime @default(now()) @map("posted_at") @db.Timestamptz(3)
+
+  @@index([incidentId, postedAt])
+  @@map("incident_updates")
+}
+
+/// A planned/in-progress/completed maintenance window, optionally scoped to specific
+/// components (same plain-string-array approach as IncidentReport.affectedComponentIds, for
+/// the same reason - see note above).
+model MaintenanceWindow {
+  id String @id @default(uuid()) @db.Uuid
+
+  title       String
+  description String?
+
+  scheduledStart DateTime @map("scheduled_start") @db.Timestamptz(3)
+  scheduledEnd   DateTime @map("scheduled_end") @db.Timestamptz(3)
+
+  affectedComponentIds String[] @map("affected_component_ids")
+
+  status MaintenanceWindowStatus @default(SCHEDULED)
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@index([status, scheduledStart])
+  @@map("maintenance_windows")
+}

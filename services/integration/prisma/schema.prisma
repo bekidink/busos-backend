@@ -1,0 +1,124 @@
+// Integration Service - the developer platform surface external partners (travel agencies,
+// aggregators, corporate booking tools) integrate against: issuing/revoking their API keys
+// (PartnerCredential) and delivering outbound webhooks for domain events they subscribe to
+// (WebhookSubscription/WebhookDelivery). This service originates no domain events of its own;
+// it's called by the gateway/other services (POST /partner-auth/verify) and by whatever
+// consumes the shared event stream (POST /webhook-deliveries/dispatch) - see
+// PartnerCredentialService and WebhookDeliveryService.
+
+generator client {
+  provider            = "prisma-client"
+  output              = "../src/generated/prisma"
+  moduleFormat        = "esm"
+  importFileExtension = "js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum PartnerCredentialStatus {
+  ACTIVE
+  REVOKED
+
+  @@map("partner_credential_status")
+}
+
+/// A partner's API key, for calling this platform's public API as an external integration (not a
+/// staff/guest token). Only a one-way hash of the raw key is ever stored (sha256 - fine for
+/// API-key verification by exact match, unlike password storage this isn't protecting a
+/// low-entropy, human-chosen secret, so no salt/slow-hash is needed); apiKeyPrefix (the raw key's
+/// first 8 chars) is kept in the clear so staff can identify which key is which in a listing
+/// without the full value ever being retrievable again after creation - see
+/// PartnerCredentialService.create.
+model PartnerCredential {
+  id       String @id @default(uuid()) @db.Uuid
+  tenantId String @map("tenant_id") @db.Uuid
+
+  partnerName  String @map("partner_name")
+  apiKeyHash   String @unique @map("api_key_hash")
+  apiKeyPrefix String @map("api_key_prefix")
+  /** e.g. "search:read", "booking:write" - checked by the calling service/gateway middleware
+   * against the operation being performed, not enforced here. */
+  scopes       String[]
+
+  status PartnerCredentialStatus @default(ACTIVE)
+
+  createdAt  DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  revokedAt  DateTime? @map("revoked_at") @db.Timestamptz(3)
+  lastUsedAt DateTime? @map("last_used_at") @db.Timestamptz(3)
+
+  webhookSubscriptions WebhookSubscription[]
+
+  @@index([tenantId])
+  @@map("partner_credentials")
+}
+
+enum WebhookSubscriptionStatus {
+  ACTIVE
+  DISABLED
+
+  @@map("webhook_subscription_status")
+}
+
+/// A partner-configured endpoint to receive outbound webhooks for domain events. signingSecret
+/// is generated on creation and, like the API key above, returned exactly once in the creation
+/// response - WebhookDeliveryService uses it (never re-exposed) to HMAC-sign each delivery's body.
+model WebhookSubscription {
+  id       String  @id @default(uuid()) @db.Uuid
+  tenantId String  @map("tenant_id") @db.Uuid
+
+  /** Optional link to the partner credential this subscription belongs to - nullable since a
+   * tenant may want a webhook subscription (e.g. its own back-office integration) with no
+   * partner API key involved at all. */
+  partnerCredentialId String?            @map("partner_credential_id") @db.Uuid
+  partnerCredential   PartnerCredential? @relation(fields: [partnerCredentialId], references: [id])
+
+  url           String
+  /** Domain event names from @busos/contracts' EventCatalog, e.g. "ticket.issued", "booking.cancelled". */
+  eventTypes    String[] @map("event_types")
+  signingSecret String   @map("signing_secret")
+
+  status WebhookSubscriptionStatus @default(ACTIVE)
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  deliveries WebhookDelivery[]
+
+  @@index([tenantId])
+  @@map("webhook_subscriptions")
+}
+
+enum WebhookDeliveryStatus {
+  PENDING
+  DELIVERED
+  FAILED
+  EXHAUSTED
+
+  @@map("webhook_delivery_status")
+}
+
+/// One row per outbound webhook attempt-chain for a single (subscription, event) occurrence.
+/// Retried by simple polling (POST /webhook-deliveries/retry-due) rather than a background job
+/// scheduler - see WebhookDeliveryService for the exponential backoff (1min/5min/30min, then
+/// EXHAUSTED) this service applies.
+model WebhookDelivery {
+  id             String              @id @default(uuid()) @db.Uuid
+  subscriptionId String              @map("subscription_id") @db.Uuid
+  subscription   WebhookSubscription @relation(fields: [subscriptionId], references: [id])
+
+  eventType String @map("event_type")
+  payload   Json
+
+  status             WebhookDeliveryStatus @default(PENDING)
+  attemptCount       Int                   @default(0) @map("attempt_count")
+  lastAttemptAt      DateTime?             @map("last_attempt_at") @db.Timestamptz(3)
+  lastResponseStatus Int?                  @map("last_response_status")
+  nextRetryAt        DateTime?             @map("next_retry_at") @db.Timestamptz(3)
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@index([subscriptionId])
+  @@index([status, nextRetryAt])
+  @@map("webhook_deliveries")
+}

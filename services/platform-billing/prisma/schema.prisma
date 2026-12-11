@@ -1,0 +1,222 @@
+// Platform Billing Service - the platform's own SaaS subscription fee charged
+// to an operator tenant (not a passenger-facing invoice). Split out of
+// `finance`, which keeps only operator-facing money: cash reconciliation,
+// trip settlement and vehicle-owner payouts.
+
+generator client {
+  provider            = "prisma-client"
+  output              = "../src/generated/prisma"
+  moduleFormat        = "esm"
+  importFileExtension = "js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum InvoiceStatus {
+  OPEN
+  PAID
+  VOID
+
+  @@map("invoice_status")
+}
+
+model TenantInvoice {
+  id       String @id @default(uuid()) @db.Uuid
+  tenantId String @map("tenant_id") @db.Uuid
+
+  periodStart DateTime      @map("period_start") @db.Timestamptz(3)
+  periodEnd   DateTime      @map("period_end") @db.Timestamptz(3)
+  amountCents Int           @map("amount_cents")
+  currency    String        @default("ETB")
+  status      InvoiceStatus @default(OPEN)
+  paidAt      DateTime?     @map("paid_at") @db.Timestamptz(3)
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@index([tenantId, status])
+  @@map("tenant_invoices")
+}
+
+// ---- Packaging: subscription plans ----------------------------------------
+
+enum BillingInterval {
+  MONTHLY
+  ANNUAL
+
+  @@map("billing_interval")
+}
+
+enum SubscriptionStatus {
+  ACTIVE
+  CANCELED
+  PAST_DUE
+
+  @@map("subscription_status")
+}
+
+/** A sellable SaaS package. Platform-admin manages these; a tenant only ever sees its own assignment. */
+model Plan {
+  id          String  @id @default(uuid()) @db.Uuid
+  name        String
+  description String?
+
+  priceCents      Int             @map("price_cents")
+  currency        String          @default("ETB")
+  billingInterval BillingInterval @map("billing_interval")
+
+  // Package limits. Explicit columns (rather than a JSON blob) since the set of
+  // limits is small, known, and worth being able to query/index on later.
+  maxBranches Int? @map("max_branches")
+  maxVehicles Int? @map("max_vehicles")
+  maxUsers    Int? @map("max_users")
+
+  active Boolean @default(true)
+
+  subscriptions TenantSubscription[]
+  entitlements  PlanEntitlement[]
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@map("plans")
+}
+
+/**
+ * A single metered limit a plan grants, e.g. `bookings_per_month: 500` or
+ * `active_vehicles: null` (unlimited). Kept as its own row type rather than
+ * extra columns on `Plan` (unlike `maxBranches`/`maxVehicles`/`maxUsers`
+ * above, which predate this model) since the set of metered metric keys is
+ * open-ended - a new one is a new row, not a schema migration.
+ */
+model PlanEntitlement {
+  id     String @id @default(uuid()) @db.Uuid
+  planId String @map("plan_id") @db.Uuid
+  plan   Plan   @relation(fields: [planId], references: [id], onDelete: Cascade)
+
+  /** e.g. "bookings_per_month", "active_vehicles", "staff_users". */
+  metricKey String @map("metric_key")
+  /** Null means unlimited for this metric. */
+  limitValue Int? @map("limit_value")
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@unique([planId, metricKey])
+  @@map("plan_entitlements")
+}
+
+/**
+ * A tenant's running count for one metered metric over one billing period.
+ * Periods are plain calendar months (UTC) for simplicity - not rolling
+ * 30-day windows or anniversary-of-subscription windows - see
+ * `UsageService.periodFor`. One row per (tenant, metric, period).
+ */
+model UsageCounter {
+  id       String @id @default(uuid()) @db.Uuid
+  tenantId String @map("tenant_id") @db.Uuid
+
+  metricKey   String   @map("metric_key")
+  periodStart DateTime @map("period_start") @db.Timestamptz(3)
+  periodEnd   DateTime @map("period_end") @db.Timestamptz(3)
+
+  currentValue Int @default(0) @map("current_value")
+
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@unique([tenantId, metricKey, periodStart])
+  @@index([tenantId, periodStart])
+  @@map("usage_counters")
+}
+
+/**
+ * A tenant's current package assignment. One row per tenant (not a history
+ * table): assigning a new plan updates this row in place, same way a
+ * subscription's "current plan" works in most billing systems - history of
+ * past plan changes isn't modeled here, only the live state.
+ */
+model TenantSubscription {
+  id       String @id @default(uuid()) @db.Uuid
+  tenantId String @unique @map("tenant_id") @db.Uuid
+
+  planId String @map("plan_id") @db.Uuid
+  plan   Plan   @relation(fields: [planId], references: [id])
+
+  status     SubscriptionStatus @default(ACTIVE)
+  startedAt  DateTime           @default(now()) @map("started_at") @db.Timestamptz(3)
+  renewsAt   DateTime?          @map("renews_at") @db.Timestamptz(3)
+  canceledAt DateTime?          @map("canceled_at") @db.Timestamptz(3)
+
+  /**
+   * When set, the tenant has been found over quota on at least one metered
+   * metric and has been given until this timestamp before enforcement (e.g.
+   * suspension) kicks in. Purely informational here - this service only
+   * surfaces grace-period state via GET /usage and the platform-admin usage
+   * endpoint; actually enforcing a suspension is a separate, out-of-scope
+   * change. Null means no grace period is in effect.
+   */
+  gracePeriodEndsAt DateTime? @map("grace_period_ends_at") @db.Timestamptz(3)
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@index([planId])
+  @@map("tenant_subscriptions")
+}
+
+// ---- Commission configuration (platform's cut of tenant transactions) -----
+
+/**
+ * The platform's take from a tenant's transactions. `tenantId` null is the
+ * single global default row; a non-null `tenantId` is a per-tenant override.
+ * Effective rate for a tenant = its override if one exists, else the global
+ * default.
+ */
+model CommissionConfig {
+  id       String  @id @default(uuid()) @db.Uuid
+  tenantId String? @unique @map("tenant_id") @db.Uuid
+
+  ratePercentBps Int @map("rate_percent_bps")
+  flatFeeCents   Int @default(0) @map("flat_fee_cents")
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@map("commission_configs")
+}
+
+// ---- Add-ons: banners -------------------------------------------------------
+
+enum BannerAudience {
+  PLATFORM
+  TENANT
+
+  @@map("banner_audience")
+}
+
+/**
+ * An in-app promotional/announcement banner. `imageUrl` is a plain external
+ * URL rather than a file-storage `fileId` reference (see
+ * services/network's Stop.imageFileId for that pattern) - a simplification
+ * judgment call, since this service has no existing internal-HTTP-client
+ * wiring to file-storage and a banner image is low-stakes display content,
+ * not a record that needs referential integrity with an uploaded file.
+ */
+model Banner {
+  id       String @id @default(uuid()) @db.Uuid
+  title    String
+  imageUrl String? @map("image_url")
+  linkUrl  String? @map("link_url")
+
+  audience BannerAudience @default(TENANT)
+  active   Boolean        @default(true)
+
+  startAt DateTime? @map("start_at") @db.Timestamptz(3)
+  endAt   DateTime? @map("end_at") @db.Timestamptz(3)
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@index([audience, active])
+  @@map("banners")
+}

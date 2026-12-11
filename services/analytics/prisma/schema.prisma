@@ -1,0 +1,40 @@
+// Analytics Service - lightweight, pragmatic v1 operational-reporting layer. It is
+// read-heavy and mostly stateless: it composes data from other services' existing
+// internal/reporting endpoints on demand rather than owning a data warehouse. The one
+// piece of real owned state is a saved/scheduled report definition (name + reportType +
+// parameters) - see ReportDefinition below. A full CDC/warehouse pipeline and a real
+// cron-based scheduler are both explicitly out of scope for this task (see
+// ReportDefinitionService.run for the synchronous "run it now" stub).
+
+generator client {
+  provider            = "prisma-client"
+  output              = "../src/generated/prisma"
+  moduleFormat        = "esm"
+  importFileExtension = "js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+/// A saved set of report parameters a tenant user wants to re-run later (and, in a future
+/// iteration, have run on a schedule - see the task note above). `reportType` is a fixed,
+/// application-validated set ('occupancy_by_route' | 'revenue_trend' | 'cashier_variance' -
+/// see reports.dto.ts REPORT_TYPES), kept as a plain string rather than a DB enum so adding a
+/// new report type later doesn't need a migration. `parameters` holds whatever that report
+/// type's query needs (dateFrom/dateTo/granularity/branchId/etc.).
+model ReportDefinition {
+  id       String @id @default(uuid()) @db.Uuid
+  tenantId String @map("tenant_id") @db.Uuid
+
+  name       String
+  reportType String @map("report_type")
+  parameters Json   @default("{}")
+
+  createdByUserId String   @map("created_by_user_id") @db.Uuid
+  createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@index([tenantId])
+  @@index([tenantId, reportType])
+  @@map("report_definitions")
+}

@@ -12,6 +12,8 @@ export interface BootstrapOptions {
   port: number;
   title: string;
   description: string;
+  /** Optional hook to configure the Nest app before it starts listening (e.g. `app.useWebSocketAdapter(...)`). */
+  configureApp?: (app: ReturnType<typeof NestFactory.create> extends Promise<infer A> ? A : never) => void | Promise<void>;
 }
 
 /**
@@ -37,6 +39,8 @@ export async function bootstrapService(appModule: unknown, options: BootstrapOpt
   );
   app.useGlobalFilters(new AllExceptionsFilter());
   app.enableShutdownHooks();
+
+  if (options.configureApp) await options.configureApp(app);
 
   const document = SwaggerModule.createDocument(
     app,

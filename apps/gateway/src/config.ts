@@ -1,7 +1,7 @@
 import { SERVICES, type ServiceName } from '@busos/contracts';
 import { z } from 'zod';
 
-const upstreamEnvKey = (service: ServiceName) => `${service.toUpperCase()}_URL`;
+const upstreamEnvKey = (service: ServiceName) => `${service.toUpperCase().replace(/-/g, '_')}_URL`;
 
 const envSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),

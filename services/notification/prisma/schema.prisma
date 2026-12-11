@@ -52,3 +52,48 @@ model NotificationLog {
   @@index([tenantId, createdAt])
   @@map("notification_logs")
 }
+
+/// The kinds of real-time events the platform pushes over the notifications websocket gateway.
+/// A fixed enum (not DB-backed) to match this service's existing NotificationChannel/NotificationStatus
+/// convention; per-tenant on/off state lives separately in NotificationEventTypeConfig below.
+enum NotificationEventType {
+  TRIP_DEPARTURE_REMINDER
+  TRIP_DELAYED
+  TRIP_CANCELLED
+  BOOKING_CONFIRMED
+  REFUND_ISSUED
+  SUPPORT_TICKET_UPDATED
+  EMERGENCY_ALERT
+
+  @@map("notification_event_type")
+}
+
+/// Per-tenant enable/disable switch for a real-time event type. No row for a (tenant, type)
+/// pair means "enabled" (the default) - rows only exist once an admin has changed the default.
+model NotificationEventTypeConfig {
+  id        String                @id @default(uuid()) @db.Uuid
+  tenantId  String                @map("tenant_id") @db.Uuid
+  eventType NotificationEventType @map("event_type")
+  enabled   Boolean               @default(true)
+  updatedAt DateTime              @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@unique([tenantId, eventType])
+  @@map("notification_event_type_configs")
+}
+
+/// Delivery log for real-time websocket events: one row per publish call. `deliveredAt` is set
+/// only when a socket was actually connected and the event was emitted to it - there is no
+/// offline queue/retry; a missed delivery is still logged (deliveredAt stays null).
+model NotificationEvent {
+  id        String                @id @default(uuid()) @db.Uuid
+  tenantId  String                @map("tenant_id") @db.Uuid
+  eventType NotificationEventType @map("event_type")
+  payload   Json
+  userId    String?               @map("user_id") @db.Uuid
+
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  deliveredAt DateTime? @map("delivered_at") @db.Timestamptz(3)
+
+  @@index([tenantId, eventType, createdAt])
+  @@map("notification_events")
+}

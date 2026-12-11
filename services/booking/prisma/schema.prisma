@@ -56,6 +56,9 @@ model Booking {
   brokerId String? @map("broker_id") @db.Uuid
   agentId  String? @map("agent_id") @db.Uuid
 
+  /// What Pricing applied, if anything - kept for audit, not re-validated on read.
+  promoCode String? @map("promo_code")
+
   pnr              String         @unique
   channel          BookingChannel
   status           BookingStatus  @default(PENDING)
@@ -67,6 +70,8 @@ model Booking {
   cancellationNote String?        @map("cancellation_note")
 
   tickets Ticket[]
+  refunds Refund[]
+  review  Review?
 
   createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
   updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
@@ -85,6 +90,18 @@ enum TicketStatus {
   @@map("ticket_status")
 }
 
+/// One row per tenant (upsert semantics - re-saving replaces it). `tiers` is a JSON array of
+/// {hoursBeforeDeparture: number, refundPercentBps: number}, sorted descending by
+/// hoursBeforeDeparture; cancelBooking walks it to find the first tier the booking still
+/// qualifies for given how many hours remain before the trip's departure.
+model CancellationPolicy {
+  tenantId  String   @id @map("tenant_id") @db.Uuid
+  tiers     Json
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@map("cancellation_policies")
+}
+
 model Ticket {
   id        String  @id @default(uuid()) @db.Uuid
   bookingId String  @map("booking_id") @db.Uuid
@@ -96,9 +113,128 @@ model Ticket {
   seatNumber      String       @map("seat_number")
   fareAmountCents Int          @map("fare_amount_cents")
   status          TicketStatus @default(ISSUED)
+  /// Short staff-enterable code for check-in (scan or type), generated alongside the PNR.
+  /// Nullable so the migration doesn't break tickets issued before this column existed.
+  checkInCode     String?      @unique @map("check_in_code")
 
   createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
 
   @@index([bookingId])
   @@map("tickets")
+}
+
+enum RefundBearer {
+  CUSTOMER
+  PLATFORM
+  TENANT
+
+  @@map("refund_bearer")
+}
+
+enum RefundStatus {
+  COMPLETED
+  PENDING_MANUAL
+  /// A refund above REFUND_APPROVAL_THRESHOLD_CENTS (see BookingService.manualRefund) is holding
+  /// here until a second staff member (never the requester - see services/approvals)
+  /// approves or rejects the open ApprovalRequest; nothing has been charged/reversed yet.
+  PENDING_APPROVAL
+  /// Terminal - the four-eyes approval was REJECTED (see BookingService.syncRefundApprovalStatus).
+  /// decisionNote from the approval is folded into `reason`; the payment was never touched.
+  REJECTED
+
+  @@map("refund_status")
+}
+
+/// Audit record of a refund decision - both the policy-driven refund cancelBooking applies
+/// automatically from the tenant's cancellation-policy tiers, and the goodwill manualRefund
+/// endpoint - recording who bears the cost so finance can report on it (see FinanceService's
+/// reconciliation/refunds views, which call this service's internal reporting endpoints).
+model Refund {
+  id        String  @id @default(uuid()) @db.Uuid
+  tenantId  String  @map("tenant_id") @db.Uuid
+  bookingId String  @map("booking_id") @db.Uuid
+  booking   Booking @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  /// Denormalized off the booking at refund time, so finance can filter/report by branch
+  /// without a join back through bookings.
+  branchId  String? @map("branch_id") @db.Uuid
+
+  /// Opaque reference to payment-service's own Payment.id (no cross-database FK).
+  paymentId String? @map("payment_id") @db.Uuid
+
+  amountCents Int     @map("amount_cents")
+  reason      String?
+
+  /// Who bears the cost of this refund: CUSTOMER (rare - e.g. a fee the customer still
+  /// forfeits), TENANT (the operator's own cancellation-policy entitlement, reducing their
+  /// trip revenue), or PLATFORM (a goodwill/manual override BusOS absorbs rather than the
+  /// tenant). Settable by the caller; defaults are applied by BookingService when omitted.
+  bearer RefundBearer
+
+  /// true when computed via the tenant's cancellation-policy tiers (cancelBooking's automatic
+  /// refund); false for a fully manual goodwill refund (the standalone manualRefund endpoint).
+  policyDriven Boolean @default(false) @map("policy_driven")
+  /// The policy tier's refund percentage (basis points) that produced this refund, when policyDriven.
+  refundPercentBps Int? @map("refund_percent_bps")
+
+  /// COMPLETED once payment-service has actually reversed the money; PENDING_MANUAL for a
+  /// partial policy entitlement payment-service can't auto-process today (it only supports
+  /// refunding a payment's full captured amount - see BookingService.cancelBooking);
+  /// PENDING_APPROVAL/REJECTED for the four-eyes approval gate on large manual refunds.
+  status RefundStatus @default(COMPLETED)
+
+  /// Set when this refund went through the four-eyes approval gate (see
+  /// BookingService.manualRefund/syncRefundApprovalStatus) - the services/approvals
+  /// ApprovalRequest.id to poll/sync for the APPROVED/REJECTED outcome. Null for every refund
+  /// below REFUND_APPROVAL_THRESHOLD_CENTS, which never goes through that gate.
+  approvalRequestId String? @map("approval_request_id") @db.Uuid
+
+  createdByUserId String?  @map("created_by_user_id") @db.Uuid
+  createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@index([tenantId, bookingId])
+  @@index([tenantId, status])
+  @@index([tenantId, createdAt])
+  @@map("refunds")
+}
+
+enum ReviewReporterType {
+  CUSTOMER
+  STAFF
+
+  @@map("review_reporter_type")
+}
+
+enum ReviewStatus {
+  PUBLISHED
+  HIDDEN
+
+  @@map("review_status")
+}
+
+/// Passenger feedback on a completed trip. One per booking (enforced by the unique
+/// index below) - the booking's own guest session/token is what lets its passenger
+/// submit this without a staff account (see BookingController.submitReview), same
+/// pattern as the rest of this service's @AllowGuest() routes: knowledge of the
+/// bookingId under a tenant-scoped guest token is the proof of ownership, there is
+/// no separate reviewer identity to check against.
+model Review {
+  id        String  @id @default(uuid()) @db.Uuid
+  tenantId  String  @map("tenant_id") @db.Uuid
+  bookingId String  @unique @map("booking_id") @db.Uuid
+  booking   Booking @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  /// Denormalized off the booking at review time (trips aren't rows in this DB - see
+  /// Booking.tripId) so GET /reviews can filter/group by trip without a peer call per row.
+  tripId String @map("trip_id") @db.Uuid
+
+  rating  Int     @db.SmallInt
+  comment String?
+
+  reporterType ReviewReporterType @default(CUSTOMER) @map("reporter_type")
+  status       ReviewStatus       @default(PUBLISHED)
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@index([tenantId, tripId])
+  @@index([tenantId, status])
+  @@map("reviews")
 }

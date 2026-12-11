@@ -8,5 +8,8 @@ export const env = loadEnv(
     SCHEDULING_URL: z.string().min(1),
     INVENTORY_URL: z.string().min(1),
     PAYMENT_URL: z.string().min(1),
+    PRICING_URL: z.string().min(1),
+    APPROVALS_URL: z.string().min(1),
+    BILLING_URL: z.string().min(1),
   }),
 );

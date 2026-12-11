@@ -70,12 +70,34 @@ model Vehicle {
   status      VehicleStatus @default(ACTIVE)
 
   documents VehicleDocument[]
+  routes    VehicleRouteAssignment[]
+
+  defects          VehicleDefect[]
+  workOrders       WorkOrder[]
+  fuelTransactions FuelTransaction[]
 
   createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
   updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
 
   @@unique([tenantId, plateNumber])
   @@map("vehicles")
+}
+
+/// Fleet-planning only: "this vehicle is earmarked for this route/destination". `routeId` is
+/// an opaque reference to services/network's Route - no real foreign key (separate database,
+/// same pattern as Booking.brokerId) - and this has no effect on trip creation or booking logic.
+model VehicleRouteAssignment {
+  id        String  @id @default(uuid()) @db.Uuid
+  tenantId  String  @map("tenant_id") @db.Uuid
+  vehicleId String  @map("vehicle_id") @db.Uuid
+  vehicle   Vehicle @relation(fields: [vehicleId], references: [id], onDelete: Cascade)
+  routeId   String  @map("route_id") @db.Uuid
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@unique([vehicleId, routeId])
+  @@index([tenantId])
+  @@map("vehicle_route_assignments")
 }
 
 enum DocumentType {
@@ -102,6 +124,10 @@ model VehicleDocument {
   documentNumber String       @map("document_number")
   issuedAt       DateTime?    @map("issued_at") @db.Timestamptz(3)
   expiresAt      DateTime     @map("expires_at") @db.Timestamptz(3)
+  /// Id of the scanned/photographed document in file-storage; confirmed to exist there
+  /// (PeersService.confirmFileExists) before being attached here. Optional for documents
+  /// recorded before the attachment feature existed.
+  fileId         String?      @map("file_id")
 
   createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
 
@@ -123,6 +149,15 @@ enum CrewStatus {
   @@map("crew_status")
 }
 
+/// LEGACY / DISPLAY RECORD going forward. CrewMember predates the crew-workforce model family
+/// below (CrewProfile and friends) and remains how crew are listed/assigned day-to-day
+/// (Trip.driverId/conductorId, role/status/document checks - see
+/// FleetService.getCrewMemberForScheduling). It is NOT being removed or deprecated in this
+/// change - only bridged: a CrewProfile may optionally link to one via CrewProfile.crewMemberId.
+/// CrewProfile is the richer, longer-term source of truth for workforce-scheduling data
+/// (qualifications/availability/duty rosters/allowances); CrewMember stays authoritative for its
+/// own existing fields/endpoints until a future full migration folds it into CrewProfile. This
+/// change only builds the bridge between the two - it does not migrate or retire CrewMember.
 model CrewMember {
   id       String @id @default(uuid()) @db.Uuid
   tenantId String @map("tenant_id") @db.Uuid
@@ -134,9 +169,300 @@ model CrewMember {
   status        CrewStatus @default(ACTIVE)
 
   documents VehicleDocument[]
+  /// Back-reference for CrewProfile.crewMemberId below (optional, at most one CrewProfile per
+  /// CrewMember - see the @unique on that field). Prisma-required inverse side only; nothing
+  /// about CrewMember's own behavior changes because of it.
+  crewProfile CrewProfile?
 
   createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
   updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
 
   @@map("crew_members")
+}
+
+// ---- Crew workforce scheduling (duty rosters, qualification-expiry and leave-conflict
+// tracking) - same category of operational-scheduling data as the vehicle/crew compliance
+// documents above (VehicleDocument), just the staffing-side equivalent. Deliberately a new,
+// parallel model family rather than extending CrewMember: CrewMember has no link to an
+// identity User and is only ever referenced today by Trip.driverId/conductorId (fleet's
+// existing bare-UUID + role/status/document checks, see FleetService.getCrewMemberForScheduling
+// and SchedulingService.assignCrew) - this family instead keys off an identity-linked
+// CrewProfile, so it can track qualifications/leave/roster/allowances per real staff member.
+
+enum CrewProfileRole {
+  DRIVER
+  CONDUCTOR
+
+  @@map("crew_profile_role")
+}
+
+/// A staff member tracked for workforce scheduling. `userId` is an opaque reference to
+/// identity's User (no hard FK - separate database, same pattern as Booking.brokerId /
+/// VehicleRouteAssignment.routeId elsewhere in this codebase).
+model CrewProfile {
+  id       String          @id @default(uuid()) @db.Uuid
+  tenantId String          @map("tenant_id") @db.Uuid
+  userId   String          @map("user_id") @db.Uuid
+  role     CrewProfileRole
+  employeeNumber String?   @map("employee_number")
+
+  /// Optional bridge to the legacy CrewMember record (see the schema note above CrewMember).
+  /// Nullable and additive: a CrewProfile can exist standalone (crew hired straight into the new
+  /// workforce system) or linked to an existing CrewMember via POST /crew/profiles
+  /// { crewMemberId } (see FleetService.createCrewProfile - 409s if that CrewMember already has
+  /// a linked profile). `@unique` enforces at most one CrewProfile per CrewMember at the DB
+  /// level. `onDelete: SetNull`: deleting a CrewMember only clears this link on CrewProfile, it
+  /// never cascades into deleting the CrewProfile - and the FK only runs in this direction, so
+  /// nothing here can ever delete a CrewMember.
+  crewMemberId String?     @unique @map("crew_member_id") @db.Uuid
+  crewMember   CrewMember? @relation(fields: [crewMemberId], references: [id], onDelete: SetNull)
+
+  qualifications  CrewQualification[]
+  availability    CrewAvailability[]
+  dutyAssignments CrewDutyAssignment[]
+  allowances      CrewAllowance[]
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@index([tenantId])
+  @@map("crew_profiles")
+}
+
+/// `status` is deliberately NOT a column here - see FleetService.computeQualificationStatus.
+/// Storing VALID/EXPIRING_SOON/EXPIRED would go stale the instant time passes expiresAt without
+/// a write happening; it's instead derived from `expiresAt` (relative to "now", or to a
+/// candidate assignment's startAt) on every read, so it can never disagree with the date it's
+/// supposedly summarizing.
+model CrewQualification {
+  id            String      @id @default(uuid()) @db.Uuid
+  tenantId      String      @map("tenant_id") @db.Uuid
+  crewProfileId String      @map("crew_profile_id") @db.Uuid
+  crewProfile   CrewProfile @relation(fields: [crewProfileId], references: [id], onDelete: Cascade)
+
+  qualificationType String    @map("qualification_type")
+  referenceNumber   String?   @map("reference_number")
+  issuedAt          DateTime? @map("issued_at") @db.Timestamptz(3)
+  expiresAt         DateTime  @map("expires_at") @db.Timestamptz(3)
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@index([crewProfileId, expiresAt])
+  @@map("crew_qualifications")
+}
+
+enum CrewAvailabilityType {
+  LEAVE
+  UNAVAILABLE
+  SICK
+
+  @@map("crew_availability_type")
+}
+
+enum CrewAvailabilityStatus {
+  REQUESTED
+  APPROVED
+  REJECTED
+
+  @@map("crew_availability_status")
+}
+
+/// Leave/unavailability calendar. Only an APPROVED entry blocks a duty assignment (see
+/// FleetService.checkCrewAssignmentEligibility) - a merely REQUESTED one is advisory.
+model CrewAvailability {
+  id            String      @id @default(uuid()) @db.Uuid
+  tenantId      String      @map("tenant_id") @db.Uuid
+  crewProfileId String      @map("crew_profile_id") @db.Uuid
+  crewProfile   CrewProfile @relation(fields: [crewProfileId], references: [id], onDelete: Cascade)
+
+  startAt DateTime                @map("start_at") @db.Timestamptz(3)
+  endAt   DateTime                @map("end_at") @db.Timestamptz(3)
+  type    CrewAvailabilityType
+  reason  String?
+  status  CrewAvailabilityStatus @default(REQUESTED)
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@index([crewProfileId, startAt, endAt])
+  @@map("crew_availabilities")
+}
+
+/// The staffing-side roster record: who is rostered for what shift/period. Separate from
+/// scheduling's Trip.driverId/conductorId (which is the operational "who's driving this one
+/// trip" field) - this is the planning/rostering record that the scheduling-conflict check
+/// (overlap + rest-hour buffer) is computed against. `tripId` is an opaque reference to
+/// scheduling's Trip when this duty period is tied to a specific trip (no hard FK, same
+/// bare-UUID convention as elsewhere).
+model CrewDutyAssignment {
+  id            String      @id @default(uuid()) @db.Uuid
+  tenantId      String      @map("tenant_id") @db.Uuid
+  crewProfileId String      @map("crew_profile_id") @db.Uuid
+  crewProfile   CrewProfile @relation(fields: [crewProfileId], references: [id], onDelete: Cascade)
+
+  startAt DateTime @map("start_at") @db.Timestamptz(3)
+  endAt   DateTime @map("end_at") @db.Timestamptz(3)
+  tripId  String?  @map("trip_id") @db.Uuid
+  notes   String?
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@index([crewProfileId, startAt, endAt])
+  @@map("crew_duty_assignments")
+}
+
+/// Data-capture point only - records a trip allowance/per-diem for later export to an external
+/// payroll product. No payroll computation engine here; `type` is a free-form label
+/// (e.g. "PER_DIEM", "OVERNIGHT") rather than an enum, since the payroll product owns that
+/// taxonomy.
+model CrewAllowance {
+  id            String      @id @default(uuid()) @db.Uuid
+  tenantId      String      @map("tenant_id") @db.Uuid
+  crewProfileId String      @map("crew_profile_id") @db.Uuid
+  crewProfile   CrewProfile @relation(fields: [crewProfileId], references: [id], onDelete: Cascade)
+  tripId        String?     @map("trip_id") @db.Uuid
+
+  amountCents Int    @map("amount_cents")
+  type        String
+  note        String?
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@index([crewProfileId])
+  @@map("crew_allowances")
+}
+
+// ---- Vehicle maintenance / workshop management ----------------------------------------------
+// A separate concern from the crew-workforce family above and from VehicleDocument (compliance
+// paperwork): this tracks physical defects found on a vehicle and the workshop's repair process
+// for them. A CRITICAL, unresolved VehicleDefect additionally fails scheduling's
+// VEHICLE_INSPECTION_CLEARED dispatch-readiness check (see FleetService.getVehicleForScheduling) -
+// additive alongside the pre-existing document-expiry check there, which is untouched.
+
+enum DefectSeverity {
+  MINOR
+  MAJOR
+  CRITICAL
+
+  @@map("defect_severity")
+}
+
+enum DefectStatus {
+  REPORTED
+  TRIAGED
+  IN_REPAIR
+  RESOLVED
+
+  @@map("defect_status")
+}
+
+model VehicleDefect {
+  id        String  @id @default(uuid()) @db.Uuid
+  tenantId  String  @map("tenant_id") @db.Uuid
+  vehicleId String  @map("vehicle_id") @db.Uuid
+  vehicle   Vehicle @relation(fields: [vehicleId], references: [id], onDelete: Cascade)
+
+  /// Opaque reference to identity's User - no hard FK, same convention as CrewProfile.userId.
+  reportedByUserId String @map("reported_by_user_id") @db.Uuid
+  description       String
+  severity          DefectSeverity
+  status            DefectStatus   @default(REPORTED)
+
+  reportedAt DateTime  @default(now()) @map("reported_at") @db.Timestamptz(3)
+  resolvedAt DateTime? @map("resolved_at") @db.Timestamptz(3)
+
+  workOrders WorkOrder[]
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@index([tenantId, vehicleId])
+  @@index([tenantId, severity, status])
+  @@map("vehicle_defects")
+}
+
+enum WorkOrderStatus {
+  REPORTED
+  TRIAGED
+  APPROVED
+  PARTS_PENDING
+  IN_PROGRESS
+  QUALITY_CHECK
+  RETURNED_TO_SERVICE
+  CLOSED
+
+  @@map("work_order_status")
+}
+
+model WorkOrder {
+  id        String         @id @default(uuid()) @db.Uuid
+  tenantId  String         @map("tenant_id") @db.Uuid
+  vehicleId String         @map("vehicle_id") @db.Uuid
+  vehicle   Vehicle        @relation(fields: [vehicleId], references: [id], onDelete: Cascade)
+  defectId  String?        @map("defect_id") @db.Uuid
+  defect    VehicleDefect? @relation(fields: [defectId], references: [id])
+
+  description        String
+  status              WorkOrderStatus @default(REPORTED)
+  estimatedCostCents Int?            @map("estimated_cost_cents")
+  actualCostCents    Int?            @map("actual_cost_cents")
+
+  openedAt DateTime  @default(now()) @map("opened_at") @db.Timestamptz(3)
+  closedAt DateTime? @map("closed_at") @db.Timestamptz(3)
+
+  labor WorkOrderLabor[]
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@index([tenantId, vehicleId])
+  @@index([tenantId, defectId])
+  @@map("work_orders")
+}
+
+model WorkOrderLabor {
+  id          String    @id @default(uuid()) @db.Uuid
+  tenantId    String    @map("tenant_id") @db.Uuid
+  workOrderId String    @map("work_order_id") @db.Uuid
+  workOrder   WorkOrder @relation(fields: [workOrderId], references: [id], onDelete: Cascade)
+
+  /// Opaque reference to identity's User - no hard FK, same convention as elsewhere in this file.
+  technicianUserId String? @map("technician_user_id") @db.Uuid
+  hours            Float
+  note             String?
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@index([workOrderId])
+  @@map("work_order_labor")
+}
+
+// ---- Fuel & consumables tracking -------------------------------------------------------------
+
+/// A single refuel event. `anomalyFlag`/`anomalyReason` are computed once at creation time (see
+/// FleetService.createFuelTransaction) from the vehicle's recent fuel history - informational
+/// only, never blocks recording the transaction.
+model FuelTransaction {
+  id        String  @id @default(uuid()) @db.Uuid
+  tenantId  String  @map("tenant_id") @db.Uuid
+  vehicleId String  @map("vehicle_id") @db.Uuid
+  vehicle   Vehicle @relation(fields: [vehicleId], references: [id], onDelete: Cascade)
+
+  /// Opaque reference to identity's User - no hard FK, same convention as elsewhere in this file.
+  driverUserId     String? @map("driver_user_id") @db.Uuid
+  odometerReading  Int     @map("odometer_reading")
+  quantityLiters   Float   @map("quantity_liters")
+  unitPriceCents   Int     @map("unit_price_cents")
+  totalCostCents   Int     @map("total_cost_cents")
+  supplierName     String? @map("supplier_name")
+  receiptReference String? @map("receipt_reference")
+  location         String?
+
+  occurredAt DateTime @map("occurred_at") @db.Timestamptz(3)
+
+  anomalyFlag   Boolean @default(false) @map("anomaly_flag")
+  anomalyReason String? @map("anomaly_reason")
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@index([tenantId, vehicleId, occurredAt])
+  @@map("fuel_transactions")
 }

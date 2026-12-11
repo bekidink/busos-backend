@@ -7,10 +7,12 @@ import { PeersService } from './peers.service.js';
 import { InventoryController } from './inventory.controller.js';
 import { InventoryService } from './inventory.service.js';
 import { InternalController } from './internal.controller.js';
+import { AddOnServicesController } from './add-on-services.controller.js';
+import { AddOnServicesService } from './add-on-services.service.js';
 
 @Module({
   imports: coreModules({ serviceName: SERVICE_NAME, env, prismaService: PrismaService, prismaModule: PrismaModule }),
-  controllers: [InventoryController, InternalController],
-  providers: [PeersService, InventoryService],
+  controllers: [InventoryController, InternalController, AddOnServicesController],
+  providers: [PeersService, InventoryService, AddOnServicesService],
 })
 export class AppModule {}

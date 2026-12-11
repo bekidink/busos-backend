@@ -149,4 +149,60 @@ export class InventoryService {
     });
     return { ok: true };
   }
+
+  /**
+   * Admin read view of a trip's seat state. `ensureSnapshot` doubles as the
+   * tenant check here - SeatBooking/TripSeat carry no tenantId of their own,
+   * so fetching the snapshot from Scheduling with this tenantId is what makes
+   * a cross-tenant tripId 404 instead of leaking another tenant's holds.
+   * Two rows can exist for the same seat on non-overlapping segments, so this
+   * returns one row per active (non-cancelled) SeatBooking, not one per seat.
+   */
+  async getTripInventory(tenantId: string, tripId: string) {
+    const snapshot = await this.ensureSnapshot(tenantId, tripId);
+    const seatNumberById = new Map(snapshot.seats.map((seat) => [seat.id, seat.seatNumber]));
+    const bookings = await this.prisma.seatBooking.findMany({
+      where: { tripId, status: { not: 'CANCELLED' } },
+      orderBy: { createdAt: 'asc' },
+    });
+    const now = new Date();
+    return bookings.map((b) => ({
+      seatId: b.seatId,
+      seatNumber: seatNumberById.get(b.seatId) ?? b.seatId,
+      status: b.status,
+      fromStopSequence: b.fromStopSequence,
+      toStopSequence: b.toStopSequence,
+      holdExpiresAt: b.holdExpiresAt,
+      bookingId: b.bookingId,
+      expired: b.status === 'HELD' && !!b.holdExpiresAt && b.holdExpiresAt < now,
+    }));
+  }
+
+  /**
+   * Force-releases a stuck hold. Only ever touches holds that are both
+   * HELD (never CONFIRMED - a paid booking is never touched here) and
+   * already past `holdExpiresAt`, so this can't cancel a live in-progress
+   * checkout; it only cleans up holds whose own expiry already passed but
+   * that are still sitting as HELD for whatever reason. Reuses
+   * `releaseSeatBookings` (the same method Booking's internal release path
+   * uses) rather than duplicating the cancellation logic, which also means
+   * the whole booking's hold group is released together, not just one seat -
+   * seats in the same hold share one expiry and one quote, so there's no
+   * correct way to release only part of a group.
+   */
+  async releaseStuckHold(tenantId: string, tripId: string, seatId: string) {
+    await this.ensureSnapshot(tenantId, tripId);
+    const now = new Date();
+    const stuck = await this.prisma.seatBooking.findFirst({
+      where: { tripId, seatId, status: 'HELD', holdExpiresAt: { lt: now } },
+      orderBy: { createdAt: 'desc' },
+    });
+    if (!stuck) {
+      throw badRequest('not_releasable', 'This seat has no expired hold to release - only expired HELD seats can be force-released.');
+    }
+    if (!stuck.bookingId) {
+      throw badRequest('not_releasable', 'This hold has no associated booking to release.');
+    }
+    return this.releaseSeatBookings(stuck.bookingId);
+  }
 }

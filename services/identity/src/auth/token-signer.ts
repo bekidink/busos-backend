@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+
 import { INTERNAL_AUDIENCE, type MembershipRole } from '@busos/contracts';
 import { type CryptoKey, importPKCS8, SignJWT } from 'jose';
 
@@ -36,6 +38,19 @@ export class TokenSigner {
     })
       .setProtectedHeader({ alg: 'RS256' })
       .setSubject(claims.userId)
+      .setIssuer(this.issuer)
+      .setAudience(this.audience)
+      .setIssuedAt()
+      .setExpirationTime(`${ttlSeconds}s`)
+      .sign(key);
+  }
+
+  /** A passenger self-service session: tenant-scoped, no staff role, no persisted Session row to revoke. */
+  async signGuestToken(tenantId: string, ttlSeconds: number): Promise<string> {
+    const key = await this.signingKey();
+    return new SignJWT({ sid: randomUUID(), tenantId, typ: 'guest' })
+      .setProtectedHeader({ alg: 'RS256' })
+      .setSubject(`guest:${randomUUID()}`)
       .setIssuer(this.issuer)
       .setAudience(this.audience)
       .setIssuedAt()

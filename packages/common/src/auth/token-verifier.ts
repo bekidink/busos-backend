@@ -9,6 +9,8 @@ export interface AuthUser {
   role: MembershipRole | null;
   branchId: string | null;
   isSuperAdmin: boolean;
+  /** A short-lived, tenant-scoped token minted for a passenger's self-service session (no staff membership). */
+  isGuest: boolean;
 }
 
 /** A service calling an internal route, e.g. `{ service: 'fleet' }`. */
@@ -55,6 +57,7 @@ export class AccessTokenVerifier {
       role: typeof payload.role === 'string' ? (payload.role as MembershipRole) : null,
       branchId: typeof payload.branchId === 'string' ? payload.branchId : null,
       isSuperAdmin: payload.isSuperAdmin === true,
+      isGuest: payload.typ === 'guest',
     };
   }
 

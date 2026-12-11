@@ -22,12 +22,110 @@ model Stop {
   latitude  Float?
   longitude Float?
 
+  /// Passenger-facing destination marketing copy (e.g. for a destination/promo listing).
+  description String? @map("description")
+  /// Opaque reference to a file-storage upload - no cross-database foreign key, same
+  /// pattern as fleet's VehicleDocument.fileId.
+  imageFileId String? @map("image_file_id")
+
+  /// Optional geographic/administrative grouping (e.g. a service area) this stop belongs to.
+  /// Nullable - not every stop needs a district.
+  districtId String?   @map("district_id") @db.Uuid
+  district   District? @relation(fields: [districtId], references: [id])
+
   routeStops RouteStop[]
+  terminalBays TerminalBay[]
 
   createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
 
   @@index([tenantId])
+  @@index([districtId])
   @@map("stops")
+}
+
+/// A physical bay/berth at a Stop (acting here as the terminal/station concept - Stop already
+/// carries name/city/location, so bays are modeled as children of it rather than inventing a
+/// duplicate top-level "terminal" model). Plain reference data: which bay a bus is assigned to
+/// at a terminal, used by BaySlotAssignment for scheduling/conflict checks below.
+model TerminalBay {
+  id        String @id @default(uuid()) @db.Uuid
+  tenantId  String @map("tenant_id") @db.Uuid
+  stationId String @map("station_id") @db.Uuid
+  station   Stop   @relation(fields: [stationId], references: [id])
+
+  label    String
+  isActive Boolean @default(true) @map("is_active")
+
+  assignments BaySlotAssignment[]
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@index([tenantId])
+  @@index([stationId])
+  @@map("terminal_bays")
+}
+
+enum BaySlotStatus {
+  SCHEDULED
+  OCCUPIED
+  COMPLETED
+  CANCELLED
+}
+
+/// A scheduled/occupied window for a bus at a TerminalBay. `tripId` is an opaque reference to
+/// scheduling's Trip UUID - no cross-service foreign key (separate databases), same pattern as
+/// e.g. Stop.imageFileId's reference to file-storage. Overlap conflict-checking (same bay,
+/// overlapping [startAt, endAt), not CANCELLED/COMPLETED) is enforced in the service layer.
+model BaySlotAssignment {
+  id    String      @id @default(uuid()) @db.Uuid
+  bayId String      @map("bay_id") @db.Uuid
+  bay   TerminalBay @relation(fields: [bayId], references: [id], onDelete: Cascade)
+
+  /// Opaque reference to scheduling's Trip id - nullable (a bay slot can be reserved ahead of a
+  /// trip being created, or held for maintenance/other ad-hoc use).
+  tripId String? @map("trip_id") @db.Uuid
+
+  startAt DateTime      @map("start_at") @db.Timestamptz(3)
+  endAt   DateTime      @map("end_at") @db.Timestamptz(3)
+  status  BaySlotStatus @default(SCHEDULED)
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@index([bayId])
+  @@index([bayId, startAt, endAt])
+  @@map("bay_slot_assignments")
+}
+
+enum DistrictStatus {
+  ACTIVE
+  SUSPENDED
+}
+
+/// Geographic/administrative grouping of Stops within a tenant (e.g. a region or service
+/// area), used to mark district-wide service disruptions (flooding, closed roads, etc.)
+/// without touching individual stops/routes. This is a network-level flag only - it does
+/// not cascade into other services' trips/bookings (separate databases, out of scope here).
+model District {
+  id       String @id @default(uuid()) @db.Uuid
+  tenantId String @map("tenant_id") @db.Uuid
+
+  name        String
+  description String?
+  /// General enable/disable toggle, independent of the operational `status` below.
+  active      Boolean @default(true)
+
+  status        DistrictStatus @default(ACTIVE)
+  cancelledAt   DateTime?      @map("cancelled_at") @db.Timestamptz(3)
+  cancelReason  String?        @map("cancel_reason")
+  reactivatedAt DateTime?      @map("reactivated_at") @db.Timestamptz(3)
+
+  stops Stop[]
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@index([tenantId])
+  @@map("districts")
 }
 
 model Route {
@@ -36,6 +134,12 @@ model Route {
 
   name String
   code String
+
+  /// Opt-in only (PRD: an operator must be able to run privately without publishing inventory
+  /// to the marketplace). When true, this route's trips are discoverable cross-tenant via
+  /// services/search's GET /search/marketplace-trips. Defaults to false - never changes the
+  /// behavior of the existing tenant-scoped GET /search/trips.
+  isMarketplaceListed Boolean @default(false) @map("is_marketplace_listed")
 
   stops RouteStop[]
 

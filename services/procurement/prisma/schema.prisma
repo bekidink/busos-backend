@@ -1,0 +1,206 @@
+// Procurement Service - ordinary back-office purchasing workflow: a supplier
+// registry and a purchase-order lifecycle from request (Requisition) through
+// approval, through to the supplier (PurchaseOrder) and physical receipt
+// (GoodsReceipt). Standalone from every other service - a Requisition and
+// PurchaseOrder reference only requestedByUserId/receivedByUserId (opaque
+// identity references, no cross-database foreign key), same pattern used
+// throughout this monorepo (e.g. parcel's tripId, support's bookingId).
+
+generator client {
+  provider            = "prisma-client"
+  output              = "../src/generated/prisma"
+  moduleFormat        = "esm"
+  importFileExtension = "js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum SupplierStatus {
+  ACTIVE
+  SUSPENDED
+
+  @@map("supplier_status")
+}
+
+/// A vendor an operator buys from (parts, fuel, stationery, services, etc).
+model Supplier {
+  id       String @id @default(uuid()) @db.Uuid
+  tenantId String @map("tenant_id") @db.Uuid
+
+  name         String
+  contactEmail String? @map("contact_email")
+  contactPhone String? @map("contact_phone")
+
+  status SupplierStatus @default(ACTIVE)
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  purchaseOrders PurchaseOrder[]
+
+  @@index([tenantId, status])
+  @@map("suppliers")
+}
+
+enum RequisitionStatus {
+  DRAFT
+  SUBMITTED
+  APPROVED
+  REJECTED
+
+  @@map("requisition_status")
+}
+
+/// A staff member's internal request to buy something, before any supplier/PO
+/// commitment exists. Goes DRAFT -> SUBMITTED -> APPROVED/REJECTED (see
+/// RequisitionService.TRANSITIONS). An APPROVED requisition may optionally be
+/// turned into a PurchaseOrder (see PurchaseOrder.requisitionId below) but
+/// isn't required to be - some POs are raised directly against a supplier.
+model Requisition {
+  id       String @id @default(uuid()) @db.Uuid
+  tenantId String @map("tenant_id") @db.Uuid
+
+  /// Opaque reference to the identity service's own User - no cross-database foreign key.
+  requestedByUserId String @map("requested_by_user_id") @db.Uuid
+
+  description String
+  status      RequisitionStatus @default(DRAFT)
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  lines          RequisitionLine[]
+  purchaseOrders PurchaseOrder[]
+
+  @@index([tenantId, status])
+  @@map("requisitions")
+}
+
+/// A single line item on a Requisition - what's wanted and the rough expected cost,
+/// before any supplier has quoted a real unit price (see PurchaseOrderLine for that).
+model RequisitionLine {
+  id            String      @id @default(uuid()) @db.Uuid
+  requisitionId String      @map("requisition_id") @db.Uuid
+  requisition   Requisition @relation(fields: [requisitionId], references: [id], onDelete: Cascade)
+
+  description              String
+  quantity                 Int
+  estimatedUnitCostCents   Int?    @map("estimated_unit_cost_cents")
+
+  @@index([requisitionId])
+  @@map("requisition_lines")
+}
+
+enum PurchaseOrderStatus {
+  DRAFT
+  SUBMITTED
+  /// A purchase order whose totalAmountCents is at or above PurchaseOrderService's
+  /// PURCHASE_ORDER_APPROVAL_THRESHOLD_CENTS is holding here (same four-eyes pattern as
+  /// booking's manual-refund gate - see services/booking/src/booking.service.ts
+  /// REFUND_APPROVAL_THRESHOLD_CENTS and its RefundStatus.PENDING_APPROVAL) until a second
+  /// staff member (never the requester - see services/approvals) approves or rejects the open
+  /// ApprovalRequest; nothing is sent to the supplier and no further status change happens
+  /// until then (see PurchaseOrderService.syncApprovalStatus).
+  PENDING_APPROVAL
+  APPROVED
+  REJECTED
+  PARTIALLY_RECEIVED
+  RECEIVED
+  INVOICE_MATCHED
+  CLOSED
+  CANCELLED
+
+  @@map("purchase_order_status")
+}
+
+/// A committed order placed with a Supplier, optionally raised from an APPROVED
+/// Requisition. Goes DRAFT -> SUBMITTED -> APPROVED/REJECTED, then as goods
+/// arrive APPROVED -> PARTIALLY_RECEIVED -> RECEIVED (see
+/// PurchaseOrderService.recordGoodsReceipt), and finally RECEIVED ->
+/// INVOICE_MATCHED -> CLOSED once the supplier invoice is reconciled.
+model PurchaseOrder {
+  id       String @id @default(uuid()) @db.Uuid
+  tenantId String @map("tenant_id") @db.Uuid
+
+  supplierId String   @map("supplier_id") @db.Uuid
+  supplier   Supplier @relation(fields: [supplierId], references: [id])
+
+  /// Set only when this PO was raised from an approved Requisition - not every PO
+  /// originates from one (a PO may be raised directly against a supplier).
+  requisitionId String?      @map("requisition_id") @db.Uuid
+  requisition   Requisition? @relation(fields: [requisitionId], references: [id])
+
+  status           PurchaseOrderStatus @default(DRAFT)
+  totalAmountCents Int                 @default(0) @map("total_amount_cents")
+  currency         String              @default("ETB")
+
+  /// Opaque reference to services/approvals' own ApprovalRequest.id (no cross-database FK) -
+  /// set together with status PENDING_APPROVAL (see PurchaseOrderService.approve), cleared once
+  /// resolved by syncApprovalStatus.
+  approvalRequestId String? @map("approval_request_id") @db.Uuid
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  lines         PurchaseOrderLine[]
+  goodsReceipts GoodsReceipt[]
+
+  @@index([tenantId, status])
+  @@index([supplierId])
+  @@index([requisitionId])
+  @@map("purchase_orders")
+}
+
+/// A single line item on a PurchaseOrder - the real, quoted unit cost (unlike
+/// RequisitionLine's estimate), and how much of it has been physically received
+/// so far (see GoodsReceiptLine, which increments this on each receipt).
+model PurchaseOrderLine {
+  id              String        @id @default(uuid()) @db.Uuid
+  purchaseOrderId String        @map("purchase_order_id") @db.Uuid
+  purchaseOrder   PurchaseOrder @relation(fields: [purchaseOrderId], references: [id], onDelete: Cascade)
+
+  description       String
+  quantity          Int
+  unitCostCents     Int    @map("unit_cost_cents")
+  receivedQuantity  Int    @default(0) @map("received_quantity")
+
+  goodsReceiptLines GoodsReceiptLine[]
+
+  @@index([purchaseOrderId])
+  @@map("purchase_order_lines")
+}
+
+/// One physical goods-receipt event against a PurchaseOrder - may be partial
+/// (only some lines/quantities arrived) or final. Recording one updates each
+/// named PurchaseOrderLine.receivedQuantity and recomputes the PO's overall
+/// status (see PurchaseOrderService.recordGoodsReceipt).
+model GoodsReceipt {
+  id              String        @id @default(uuid()) @db.Uuid
+  purchaseOrderId String        @map("purchase_order_id") @db.Uuid
+  purchaseOrder   PurchaseOrder @relation(fields: [purchaseOrderId], references: [id], onDelete: Cascade)
+
+  /// Opaque reference to the identity service's own User - no cross-database foreign key.
+  receivedByUserId String   @map("received_by_user_id") @db.Uuid
+  receivedAt       DateTime @default(now()) @map("received_at") @db.Timestamptz(3)
+  note             String?
+
+  lines GoodsReceiptLine[]
+
+  @@index([purchaseOrderId])
+  @@map("goods_receipts")
+}
+
+/// Per-line quantity received within one GoodsReceipt event.
+model GoodsReceiptLine {
+  id                  String       @id @default(uuid()) @db.Uuid
+  goodsReceiptId      String       @map("goods_receipt_id") @db.Uuid
+  goodsReceipt        GoodsReceipt @relation(fields: [goodsReceiptId], references: [id], onDelete: Cascade)
+
+  purchaseOrderLineId String            @map("purchase_order_line_id") @db.Uuid
+  purchaseOrderLine   PurchaseOrderLine @relation(fields: [purchaseOrderLineId], references: [id])
+
+  quantityReceived Int @map("quantity_received")
+
+  @@index([goodsReceiptId])
+  @@index([purchaseOrderLineId])
+  @@map("goods_receipt_lines")
+}

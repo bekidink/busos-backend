@@ -1,0 +1,62 @@
+// Approvals Service - a small, reusable "four-eyes" approval-request workflow for sensitive,
+// high-value actions elsewhere in the platform (e.g. a large booking refund). Any service can
+// open a PENDING request via the internal API and poll/sync its outcome; tenant staff (OWNER/
+// ADMIN) decide it. The one hard rule with no exception: the decider can never be the requester
+// (see ApprovalRequestService.decide) - self-approval is always rejected, even for a
+// superadmin-with-tenant-membership account.
+
+generator client {
+  provider            = "prisma-client"
+  output              = "../src/generated/prisma"
+  moduleFormat        = "esm"
+  importFileExtension = "js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum ApprovalStatus {
+  PENDING
+  APPROVED
+  REJECTED
+
+  @@map("approval_status")
+}
+
+/// One row per sensitive action awaiting a second person's sign-off. `requestType` + `referenceId`
+/// identify the thing being approved in the requesting service's own domain (e.g.
+/// requestType="booking_refund", referenceId=<booking-service Refund.id>) - no cross-database FK,
+/// same "opaque reference id" convention used throughout this platform (see e.g. booking's Refund.paymentId).
+model ApprovalRequest {
+  id       String @id @default(uuid()) @db.Uuid
+  tenantId String @map("tenant_id") @db.Uuid
+
+  /// e.g. "booking_refund". Free-form so new call sites don't need a schema change.
+  requestType String @map("request_type")
+  /// The UUID of the thing being approved, in the requesting service's own id space.
+  referenceId String @map("reference_id") @db.Uuid
+
+  requestedByUserId String @map("requested_by_user_id") @db.Uuid
+
+  /// For display/threshold context only - this service doesn't enforce any threshold itself,
+  /// the requesting service decides when a request is even worth opening.
+  amountCents Int? @map("amount_cents")
+  /// Why the requester is asking - required context for whoever decides this.
+  reason String
+
+  status ApprovalStatus @default(PENDING)
+
+  /// Hard rule, enforced in ApprovalRequestService.decide with no exception: this can never
+  /// equal requestedByUserId. Self-approval is always rejected, 403.
+  decidedByUserId String?   @map("decided_by_user_id") @db.Uuid
+  decidedAt       DateTime? @map("decided_at") @db.Timestamptz(3)
+  decisionNote    String?   @map("decision_note")
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@index([tenantId, status])
+  @@index([tenantId, requestType])
+  @@index([tenantId, referenceId])
+  @@map("approval_requests")
+}

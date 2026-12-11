@@ -1,6 +1,11 @@
 import { IsEmail, IsOptional, IsString, MinLength } from 'class-validator';
 
-export class RegisterTenantDto {
+/**
+ * Tenant onboarding is now platform-admin-gated (tenants no longer self-register) - see
+ * `AuthService.provisionTenant`. No password field: a random temporary password is
+ * generated server-side and returned once in the response for the admin to hand off.
+ */
+export class ProvisionTenantDto {
   @IsString()
   @MinLength(2)
   tenantName!: string;
@@ -9,6 +14,7 @@ export class RegisterTenantDto {
   @MinLength(2)
   tenantSlug!: string;
 
+  /** The new tenant owner's full name. */
   @IsString()
   @MinLength(2)
   fullName!: string;
@@ -19,10 +25,6 @@ export class RegisterTenantDto {
   @IsOptional()
   @IsString()
   phone?: string;
-
-  @IsString()
-  @MinLength(8)
-  password!: string;
 }
 
 export class LoginDto {
@@ -41,6 +43,12 @@ export class LoginDto {
 export class RefreshDto {
   @IsString()
   refreshToken!: string;
+}
+
+export class GuestSessionDto {
+  @IsString()
+  @MinLength(2)
+  tenantSlug!: string;
 }
 
 export class ServiceTokenDto {

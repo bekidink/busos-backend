@@ -128,14 +128,28 @@ const proxies = Object.fromEntries(
       xfwd: true,
       proxyTimeout: 30_000,
       timeout: 30_000,
+      // Lets the notification service's websocket gateway (see services/notification) be reached
+      // through the gateway. Harmless for every other, HTTP-only upstream: `ws:true` only changes
+      // behavior for an actual `upgrade` request, and we only ever forward those below for routes
+      // that resolve to a service (see the `server.on('upgrade', ...)` handler).
+      ws: true,
       on: {
         error: (err, req, res) => {
           // eslint-disable-next-line no-console
           console.error(`upstream error (${name}):`, err);
-          const response = res as Response;
-          if (!response.headersSent) {
-            response.status(502).json(errorBody(req as Request, 'upstream_unavailable', 'The service is temporarily unavailable'));
+          // For a normal HTTP request `res` is an Express Response; for a websocket upgrade (now
+          // possible since `ws: true` above) it's the raw net.Socket instead (and can be undefined),
+          // which has no `.status`/`.headersSent` - handling only the Response shape here crashed
+          // the whole gateway process on any upstream hiccup during a live websocket connection.
+          if (res && typeof (res as Response).status === 'function') {
+            const response = res as Response;
+            if (!response.headersSent) {
+              response.status(502).json(errorBody(req as Request, 'upstream_unavailable', 'The service is temporarily unavailable'));
+            }
+            return;
           }
+          const socket = res as unknown as { destroyed?: boolean; destroy?: () => void } | undefined;
+          if (socket?.destroy && !socket.destroyed) socket.destroy();
         },
       },
     }),
@@ -153,6 +167,24 @@ const server = app.listen(env.PORT, () => {
 });
 server.headersTimeout = 30_000;
 server.requestTimeout = 60_000;
+
+// WebSocket upgrade proxying: Express/http-proxy-middleware only forward a normal request/response
+// cycle; an `upgrade` (the HTTP handshake a websocket connection starts with) bypasses Express
+// entirely and must be wired up on the raw http.Server. Today only the notification service's
+// socket.io gateway uses this (mounted under '/api/v1/notifications/socket.io/', so it resolves
+// through the existing notification route below) - this handler is generic, so any other service
+// that later adds a websocket gateway under a routed prefix gets upgrade proxying for free.
+server.on('upgrade', (req, socket, head) => {
+  const service = resolveService(req.url ?? '');
+  const proxy = service ? proxies[service] : null;
+  if (!proxy) {
+    socket.destroy();
+    return;
+  }
+  // An http.Server 'upgrade' socket is always a real net.Socket at runtime; @types/node just
+  // widens it to the more general Duplex, which http-proxy-middleware's types don't accept.
+  proxy.upgrade(req, socket as import('node:net').Socket, head);
+});
 
 const shutdown = () => {
   server.close(() => {

@@ -113,29 +113,278 @@ model VehicleOwnerPayout {
   @@map("vehicle_owner_payouts")
 }
 
-enum InvoiceStatus {
-  OPEN
-  PAID
-  VOID
+// ---------------------------------------------------------------------------
+// Double-entry ledger layer (additive, sits underneath the models above).
+//
+// Design notes:
+// - Journals are immutable once created: no update/delete, only `reverse`
+//   (creates a new Journal with flipped debit/credit, linked via
+//   `reversalOfJournalId`).
+// - Posting is idempotent on (tenantId, sourceType, sourceReference) - see
+//   JournalPostingService. A reversal is itself posted through the same
+//   idempotent path with sourceType 'reversal' and sourceReference set to the
+//   original journal's id, so reversing the same journal twice is a no-op.
+// - Balanced-entry invariant (sum(debitCents) == sum(creditCents) per
+//   journal) is enforced in application code (JournalPostingService), not at
+//   the DB layer, since Postgres has no native cross-row SUM constraint.
+// ---------------------------------------------------------------------------
 
-  @@map("invoice_status")
+enum AccountType {
+  ASSET
+  LIABILITY
+  EQUITY
+  REVENUE
+  EXPENSE
+
+  @@map("account_type")
 }
 
-/// The platform's own subscription fee charged to an operator tenant (not a
-/// passenger-facing invoice) - MVP A "tenant billing".
-model TenantInvoice {
-  id       String @id @default(uuid()) @db.Uuid
-  tenantId String @map("tenant_id") @db.Uuid
+/// Chart of accounts, per tenant. A minimal default chart (Cash, Accounts
+/// Receivable, Ticket Revenue, Refunds Payable, Commission Expense, Suspense)
+/// is auto-seeded on first use per tenant by ChartOfAccountsService - see
+/// that file for the exact seed set and reasoning. This is deliberately a
+/// small starting chart, not an exhaustive one; it can be extended over time
+/// (sub-accounts via parentAccountId).
+model ChartOfAccount {
+  id       String      @id @default(uuid()) @db.Uuid
+  tenantId String      @map("tenant_id") @db.Uuid
+  code     String
+  name     String
+  type     AccountType
 
-  periodStart DateTime      @map("period_start") @db.Timestamptz(3)
-  periodEnd   DateTime      @map("period_end") @db.Timestamptz(3)
-  amountCents Int           @map("amount_cents")
-  currency    String        @default("ETB")
-  status      InvoiceStatus @default(OPEN)
-  paidAt      DateTime?     @map("paid_at") @db.Timestamptz(3)
+  parentAccountId String?          @map("parent_account_id") @db.Uuid
+  parentAccount   ChartOfAccount?  @relation("AccountHierarchy", fields: [parentAccountId], references: [id])
+  childAccounts   ChartOfAccount[] @relation("AccountHierarchy")
+
+  journalLines JournalLine[]
 
   createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
 
-  @@index([tenantId, status])
-  @@map("tenant_invoices")
+  @@unique([tenantId, code])
+  @@index([tenantId, type])
+  @@map("chart_of_accounts")
+}
+
+enum AccountingPeriodStatus {
+  OPEN
+  LOCKED
+
+  @@map("accounting_period_status")
+}
+
+/// A simple accounting period lock. Once LOCKED, no new Journal may have an
+/// effectiveDate inside [startDate, endDate] (see JournalPostingService).
+/// Full close-readiness validation (e.g. rejecting a lock while unreconciled
+/// variance items remain elsewhere in the system) is NOT implemented here -
+/// this is a mechanical lock only; see JournalPostingService.lockPeriod doc
+/// comment for the future-work note.
+model AccountingPeriod {
+  id        String                 @id @default(uuid()) @db.Uuid
+  tenantId  String                 @map("tenant_id") @db.Uuid
+  startDate DateTime               @map("start_date") @db.Timestamptz(3)
+  endDate   DateTime               @map("end_date") @db.Timestamptz(3)
+  status    AccountingPeriodStatus @default(OPEN)
+  lockedAt  DateTime?              @map("locked_at") @db.Timestamptz(3)
+
+  journals       Journal[]
+  closeChecklist PeriodCloseChecklistItem[]
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@index([tenantId, startDate, endDate])
+  @@map("accounting_periods")
+}
+
+enum PeriodCloseChecklistItemType {
+  ALL_CASHIER_SESSIONS_CLOSED
+  ALL_JOURNALS_BALANCED
+  NO_UNRESOLVED_RECONCILIATION_VARIANCES
+  TRIAL_BALANCE_REVIEWED
+
+  @@map("period_close_checklist_item_type")
+}
+
+enum PeriodCloseChecklistStatus {
+  PENDING
+  PASSED
+  FAILED
+  ACKNOWLEDGED
+
+  @@map("period_close_checklist_status")
+}
+
+/// Period-close readiness checklist (one row per item per period), seeded as PENDING when the
+/// period is created. ALL_CASHIER_SESSIONS_CLOSED/ALL_JOURNALS_BALANCED/
+/// NO_UNRESOLVED_RECONCILIATION_VARIANCES are recomputed from live state on every
+/// close-readiness check (overwriting a prior automatic value) unless a staff member has set the
+/// row to ACKNOWLEDGED, which sticks until changed again via
+/// PATCH /finance/ledger/accounting-periods/:id/close-checklist/:item - the finance equivalent of
+/// the scheduling dispatch-checklist's NOT_APPLICABLE override. TRIAL_BALANCE_REVIEWED has no
+/// automatic check at all and is manual-only (see PeriodCloseChecklistService for exact
+/// semantics). POST .../lock requires every item PASSED or ACKNOWLEDGED, UNLESS the period has
+/// zero checklist rows at all (predates this feature), which skips the gate for backward
+/// compatibility - same pattern as the scheduling dispatch-approval gate.
+model PeriodCloseChecklistItem {
+  id       String                       @id @default(uuid()) @db.Uuid
+  periodId String                       @map("period_id") @db.Uuid
+  period   AccountingPeriod             @relation(fields: [periodId], references: [id], onDelete: Cascade)
+  item     PeriodCloseChecklistItemType
+
+  status PeriodCloseChecklistStatus @default(PENDING)
+
+  checkedAt       DateTime? @map("checked_at") @db.Timestamptz(3)
+  /// Null when the status was set by an automatic check rather than a staff member.
+  checkedByUserId String?   @map("checked_by_user_id") @db.Uuid
+  /// Required for any staff-made change - the basis for the determination.
+  note            String?
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@unique([periodId, item])
+  @@map("period_close_checklist_items")
+}
+
+/// Posting header. Immutable once created - no update/delete endpoint exists;
+/// corrections go through `reverse` (POST .../ledger/journals/:id/reverse),
+/// which inserts a new Journal with debit/credit flipped, referencing this
+/// one via reversalOfJournalId.
+model Journal {
+  id            String   @id @default(uuid()) @db.Uuid
+  tenantId      String   @map("tenant_id") @db.Uuid
+  postedAt      DateTime @default(now()) @map("posted_at") @db.Timestamptz(3)
+  effectiveDate DateTime @map("effective_date") @db.Timestamptz(3)
+
+  periodId String?           @map("period_id") @db.Uuid
+  period   AccountingPeriod? @relation(fields: [periodId], references: [id])
+
+  /// e.g. "cashier_session", "booking", "refund", "reversal".
+  sourceType String @map("source_type")
+  /// The UUID of the originating record (or, for a reversal, the id of the
+  /// Journal being reversed) - combined with sourceType and tenantId this is
+  /// the idempotency key (see @@unique below).
+  sourceReference String @map("source_reference")
+
+  reversalOfJournalId String?  @unique @map("reversal_of_journal_id") @db.Uuid
+  reversalOfJournal   Journal? @relation("JournalReversal", fields: [reversalOfJournalId], references: [id])
+  reversedBy          Journal? @relation("JournalReversal")
+
+  /// The transaction's native currency for this journal header (ISO code, e.g. "ETB"/"USD").
+  /// Additive only: existing posting logic (JournalPostingService) still posts every journal line
+  /// in the implicit platform currency and does NOT auto-convert amounts to a tenant base
+  /// currency at posting time - that full multi-currency ledger posting is explicit follow-up
+  /// work, out of scope here (see FxService doc comment for the conversion primitive it would
+  /// use). Defaults to "ETB" - same fallback JournalLine.currency already uses - rather than a
+  /// true SQL NULL, so every existing/new journal always reports a well-defined currency.
+  currencyCode String @default("ETB") @map("currency_code")
+
+  createdByUserId String?  @map("created_by_user_id") @db.Uuid
+  createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  lines JournalLine[]
+
+  @@unique([tenantId, sourceType, sourceReference])
+  @@index([tenantId, sourceType])
+  @@index([tenantId, effectiveDate])
+  @@map("journals")
+}
+
+model JournalLine {
+  id          String         @id @default(uuid()) @db.Uuid
+  journalId   String         @map("journal_id") @db.Uuid
+  journal     Journal        @relation(fields: [journalId], references: [id])
+  accountId   String         @map("account_id") @db.Uuid
+  account     ChartOfAccount @relation(fields: [accountId], references: [id])
+  debitCents  Int            @default(0) @map("debit_cents")
+  creditCents Int            @default(0) @map("credit_cents")
+  currency    String         @default("ETB")
+  description String?
+
+  @@index([journalId])
+  @@index([accountId])
+  @@map("journal_lines")
+}
+
+// ---------------------------------------------------------------------------
+// Multi-currency + statutory tax layer (additive - see FxService/TaxService
+// doc comments for the exact endpoints and the VAT-inclusive-pricing
+// convention `tax/compute` relies on). Neither layer rewrites existing
+// ledger-posting or booking/inventory pricing logic; both are pure
+// reference-data + calculation additions consumed by future posting work.
+// ---------------------------------------------------------------------------
+
+/// Currency reference data (ISO-4217-style codes). Platform-wide, not tenant-scoped - a currency
+/// either exists in the system or it doesn't. Rows are created on demand (upserted) by
+/// FxService.upsertRate / the fx/rates endpoints rather than a fixed migration seed, the same
+/// "create on first use" pattern ChartOfAccountsService uses for its default chart.
+model Currency {
+  code          String  @id
+  name          String
+  decimalPlaces Int     @default(2) @map("decimal_places")
+  isActive      Boolean @default(true) @map("is_active")
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@map("currencies")
+}
+
+/// A manually-entered FX rate: 1 unit of baseCurrencyCode = `rate` units of quoteCurrencyCode,
+/// effective at `effectiveAt`. Staff-managed only in this release - no external FX-provider
+/// integration (`source` is a free-text label, e.g. "manual"). FxService.convert picks the most
+/// recent row for the (base, quote) pair with `effectiveAt <= at`, 404ing when none exists -
+/// there is deliberately no forward/backward interpolation or synthetic inverse-rate lookup.
+model ExchangeRate {
+  id                String   @id @default(uuid()) @db.Uuid
+  baseCurrencyCode  String   @map("base_currency_code")
+  quoteCurrencyCode String   @map("quote_currency_code")
+  rate              Decimal  @db.Decimal(24, 10)
+  effectiveAt       DateTime @map("effective_at") @db.Timestamptz(3)
+  source            String   @default("manual")
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@index([baseCurrencyCode, quoteCurrencyCode, effectiveAt])
+  @@map("exchange_rates")
+}
+
+/// A tax authority scope. `tenantId` null means this is a platform-default jurisdiction a tenant
+/// falls back to when it has configured none of its own (same null-tenant-is-platform-default
+/// convention used across the repo, e.g. services/compliance, services/support) - managing the
+/// null-tenant rows requires `isSuperAdmin && !tenantId` (see TaxController), never `isSuperAdmin`
+/// alone, since the smoke-test super-admin also holds a real tenant membership.
+model TaxJurisdiction {
+  id          String  @id @default(uuid()) @db.Uuid
+  tenantId    String? @map("tenant_id") @db.Uuid
+  name        String
+  countryCode String  @map("country_code")
+  isActive    Boolean @default(true) @map("is_active")
+
+  rates TaxRate[]
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@index([tenantId, isActive])
+  @@map("tax_jurisdictions")
+}
+
+/// One rate within a jurisdiction (e.g. "VAT Standard" at 15%), optionally scoped to a single
+/// chart-of-accounts code via `appliesToAccountCode` (e.g. only ticket revenue) - null applies to
+/// any account. `effectiveFrom`/`effectiveTo` (nullable = still open-ended) bound when the rate
+/// applies; TaxService.compute picks every rate in-scope and in-effect at the query date and
+/// sums them (support for stacked rates, e.g. a national + local VAT, without modeling that as a
+/// special case).
+model TaxRate {
+  id                   String          @id @default(uuid()) @db.Uuid
+  jurisdictionId       String          @map("jurisdiction_id") @db.Uuid
+  jurisdiction         TaxJurisdiction @relation(fields: [jurisdictionId], references: [id], onDelete: Cascade)
+  name                 String
+  ratePercent          Decimal         @map("rate_percent") @db.Decimal(7, 3)
+  appliesToAccountCode String?         @map("applies_to_account_code")
+  effectiveFrom        DateTime        @map("effective_from") @db.Timestamptz(3)
+  effectiveTo          DateTime?       @map("effective_to") @db.Timestamptz(3)
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@index([jurisdictionId, appliesToAccountCode])
+  @@map("tax_rates")
 }

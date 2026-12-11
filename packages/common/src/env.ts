@@ -50,6 +50,9 @@ export const internalCallsEnvSchema = z.object({
   SALES_URL: z.string().optional(),
   FINANCE_URL: z.string().optional(),
   NOTIFICATION_URL: z.string().optional(),
+  PRICING_URL: z.string().optional(),
+  FILE_STORAGE_URL: z.string().optional(),
+  BILLING_URL: z.string().optional(),
 });
 
 export type InternalCallsEnv = z.infer<typeof internalCallsEnvSchema>;
@@ -67,6 +70,9 @@ export const internalModuleOptions = (env: InternalCallsEnv) => ({
   salesUrl: env.SALES_URL,
   financeUrl: env.FINANCE_URL,
   notificationUrl: env.NOTIFICATION_URL,
+  pricingUrl: env.PRICING_URL,
+  fileStorageUrl: env.FILE_STORAGE_URL,
+  billingUrl: env.BILLING_URL,
 });
 
 export const decodeBase64 = (value: string) => Buffer.from(value, 'base64').toString('utf8');

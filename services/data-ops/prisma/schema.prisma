@@ -1,0 +1,87 @@
+// Data-Ops Service - bulk CSV import/export for operators migrating onto BusOS.
+// Owns only the *staging* record of an import (ImportJob/ImportRowResult); it
+// never writes directly into another service's tables. A commit calls the
+// target service's own internal/create endpoint per valid row (see
+// peers.service.ts), the same cross-service pattern used throughout the
+// monorepo (e.g. parcel calling scheduling, pricing calling network).
+
+generator client {
+  provider            = "prisma-client"
+  output              = "../src/generated/prisma"
+  moduleFormat        = "esm"
+  importFileExtension = "js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum ImportStatus {
+  PREVIEW
+  COMMITTED
+  DISCARDED
+
+  @@map("import_status")
+}
+
+/// One CSV upload: a batch of rows staged for review before anything is written to the
+/// target domain tables (network's Stop, pricing's FareRule, ...). `importType` is a plain
+/// string rather than an enum - new import types (new CSV shapes) are additive, no migration
+/// needed, matching the first-version import types this service ships with ("stops", "fares").
+model ImportJob {
+  id       String @id @default(uuid()) @db.Uuid
+  tenantId String @map("tenant_id") @db.Uuid
+
+  /// e.g. "stops", "fares" - see data-ops.service.ts's IMPORT_TYPES for the supported set.
+  importType String       @map("import_type")
+  status     ImportStatus @default(PREVIEW)
+
+  rawFileName String @map("raw_file_name")
+  totalRows   Int    @map("total_rows")
+  validRows   Int    @map("valid_rows")
+  invalidRows Int    @map("invalid_rows")
+
+  createdByUserId String    @map("created_by_user_id") @db.Uuid
+  createdAt       DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  committedAt     DateTime? @map("committed_at") @db.Timestamptz(3)
+
+  rows ImportRowResult[]
+
+  @@index([tenantId])
+  @@index([tenantId, status])
+  @@map("import_jobs")
+}
+
+/// One parsed CSV row and its validation outcome. Rows are never deleted/mutated by a later
+/// preview - each POST /imports/preview creates a brand-new ImportJob with its own rows.
+model ImportRowResult {
+  id          String    @id @default(uuid()) @db.Uuid
+  importJobId String    @map("import_job_id") @db.Uuid
+  importJob   ImportJob @relation(fields: [importJobId], references: [id], onDelete: Cascade)
+
+  rowNumber Int @map("row_number")
+
+  /// The raw CSV row as a column-name -> string-value object (CSV has no types), exactly as
+  /// parsed - useful for showing staff exactly what they uploaded, and is the payload the
+  /// commit step maps into the target service's create DTO.
+  rawData Json @map("raw_data")
+
+  isValid Boolean @map("is_valid")
+
+  /// Array of field-level error strings (e.g. "city: required", "routeCode: no route with this
+  /// code exists for this tenant"). Null when isValid=true. A commit-time failure (the target
+  /// service rejected an otherwise-valid row, e.g. a race) is appended here too, after the fact -
+  /// see data-ops.service.ts's commit().
+  validationErrors Json? @map("validation_errors")
+
+  /// create-only for this first version (see data-ops.service.ts header comment): every valid
+  /// row creates a new record in the target service, never an upsert/update of an existing one.
+  /// Column kept (rather than dropped) so a future version can support upsert-by-natural-key
+  /// without a schema change - it would just start setting this to false for matched rows.
+  willCreate Boolean @default(true) @map("will_create")
+
+  @@index([importJobId])
+  @@index([importJobId, rowNumber])
+  @@index([importJobId, isValid])
+  @@map("import_row_results")
+}

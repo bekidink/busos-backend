@@ -1,0 +1,18 @@
+// Search Service - a thin trip-search aggregator over network + scheduling.
+// No tables of its own: it holds no business data, only queries both
+// services live and caches the combined result briefly in Redis. It exists as
+// its own deployable (per PRD Section 18) so the query shape and caching
+// policy can evolve independently of either upstream service. A real
+// database is still provisioned so it fits the platform's "one database per
+// service" convention and the shared health check has something to ping.
+
+generator client {
+  provider            = "prisma-client"
+  output              = "../src/generated/prisma"
+  moduleFormat        = "esm"
+  importFileExtension = "js"
+}
+
+datasource db {
+  provider = "postgresql"
+}

@@ -1,14 +1,19 @@
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { Inject, Injectable, UnauthorizedException } from '@nestjs/common';
-import { conflict, decodeBase64, REDIS, revokedSessionKey } from '@busos/common';
+import { conflict, decodeBase64, notFound, REDIS, revokedSessionKey } from '@busos/common';
 import type { Redis } from 'ioredis';
 import * as argon2 from 'argon2';
 
 import { env } from '../config.js';
 import { PrismaService } from '../prisma.service.js';
-import type { LoginDto, RegisterTenantDto } from './auth.dto.js';
+import type { GuestSessionDto, LoginDto, ProvisionTenantDto } from './auth.dto.js';
 import { hashSecret, issueRefreshToken, parseRefreshToken } from './refresh-token.js';
 import { TokenSigner } from './token-signer.js';
+
+/** A URL-safe, human-handoff-friendly one-time password for an admin-provisioned account. */
+function generateTemporaryPassword(): string {
+  return randomBytes(9).toString('base64url'); // 12 chars, well above the 8-char minimum elsewhere
+}
 
 @Injectable()
 export class AuthService {
@@ -19,7 +24,14 @@ export class AuthService {
     @Inject(REDIS) private readonly redis: Redis,
   ) {}
 
-  async registerTenant(dto: RegisterTenantDto) {
+  /**
+   * Admin-provisioned tenant onboarding (replaces the old public self-service registration -
+   * see `AuthController.registerTenant` / `PlatformController.provisionTenant`, both gated on
+   * a tenant-less super-admin session). Creates the tenant + OWNER user exactly as the old
+   * self-service flow did, but issues the owner a random temporary password instead of logging
+   * the caller in as them, and returns it once so the admin can hand it off.
+   */
+  async provisionTenant(dto: ProvisionTenantDto) {
     const existingTenant = await this.prisma.tenant.findUnique({ where: { slug: dto.tenantSlug } });
     if (existingTenant) throw conflict('tenant_slug_taken', 'That tenant slug is already taken.');
 
@@ -28,7 +40,8 @@ export class AuthService {
     });
     if (existingUser) throw conflict('account_exists', 'An account with that email or phone already exists.');
 
-    const passwordHash = await argon2.hash(dto.password);
+    const temporaryPassword = generateTemporaryPassword();
+    const passwordHash = await argon2.hash(temporaryPassword);
 
     const { tenant, user, membership } = await this.prisma.$transaction(async (tx) => {
       const tenant = await tx.tenant.create({
@@ -43,10 +56,14 @@ export class AuthService {
       return { tenant, user, membership };
     });
 
-    return this.issueSession(user.id, user.fullName, tenant.id, membership.role, membership.branchId, false);
+    return {
+      tenant: { id: tenant.id, name: tenant.name, slug: tenant.slug, status: tenant.status },
+      owner: { id: user.id, fullName: user.fullName, email: user.email, phone: user.phone, role: membership.role },
+      temporaryPassword,
+    };
   }
 
-  async login(dto: LoginDto) {
+  async login(dto: LoginDto, userAgent?: string) {
     const user = await this.prisma.user.findFirst({
       where: { OR: [{ email: dto.identifier }, { phone: dto.identifier }] },
       include: { memberships: { include: { tenant: true } } },
@@ -57,7 +74,7 @@ export class AuthService {
     if (!passwordValid) throw new UnauthorizedException('Invalid credentials.');
 
     if (user.isSuperAdmin && !dto.tenantSlug) {
-      return this.issueSession(user.id, user.fullName, null, null, null, true);
+      return this.issueSession(user.id, user.fullName, null, null, null, true, userAgent);
     }
 
     const activeMemberships = user.memberships.filter((m) => m.status === 'ACTIVE');
@@ -74,6 +91,40 @@ export class AuthService {
       membership.role,
       membership.branchId,
       user.isSuperAdmin,
+      userAgent,
+    );
+  }
+
+  /**
+   * Google OAuth callback: matches an EXISTING user by email and issues a normal session the
+   * same way `login()` does - social login never auto-creates an account. Mirrors `login()`'s
+   * tenant-resolution logic exactly, minus the password check (Google already proved identity).
+   */
+  async loginWithGoogle(email: string, userAgent?: string) {
+    const user = await this.prisma.user.findFirst({
+      where: { email },
+      include: { memberships: { include: { tenant: true } } },
+    });
+    if (!user) {
+      throw notFound('No BusOS account for this Google email — ask a platform admin to provision one');
+    }
+
+    if (user.isSuperAdmin) {
+      return this.issueSession(user.id, user.fullName, null, null, null, true, userAgent);
+    }
+
+    const activeMemberships = user.memberships.filter((m) => m.status === 'ACTIVE');
+    const membership = activeMemberships[0];
+    if (!membership) throw new UnauthorizedException('No active membership found for this account.');
+
+    return this.issueSession(
+      user.id,
+      user.fullName,
+      membership.tenantId,
+      membership.role,
+      membership.branchId,
+      user.isSuperAdmin,
+      userAgent,
     );
   }
 
@@ -95,7 +146,7 @@ export class AuthService {
 
     const { token, tokenHash } = issueRefreshToken(session.id);
     const expiresAt = new Date(Date.now() + env.REFRESH_TOKEN_TTL_DAYS * 86_400_000);
-    await this.prisma.session.update({ where: { id: session.id }, data: { tokenHash, expiresAt } });
+    await this.prisma.session.update({ where: { id: session.id }, data: { tokenHash, expiresAt, lastSeenAt: new Date() } });
 
     const accessToken = await this.signer.signUserToken(
       {
@@ -125,6 +176,36 @@ export class AuthService {
     return this.signer.signServiceToken(clientId, env.SERVICE_TOKEN_TTL_SECONDS);
   }
 
+  /** A short-lived, tenant-scoped session for a passenger using the public booking site - no account needed. */
+  async guestSession(dto: GuestSessionDto) {
+    const tenant = await this.prisma.tenant.findUnique({ where: { slug: dto.tenantSlug } });
+    if (!tenant) throw notFound('Tenant');
+    const accessToken = await this.signer.signGuestToken(tenant.id, env.GUEST_TOKEN_TTL_SECONDS);
+    return {
+      accessToken,
+      expiresIn: env.GUEST_TOKEN_TTL_SECONDS,
+      tenant: { id: tenant.id, name: tenant.name, slug: tenant.slug, timezone: tenant.timezone },
+    };
+  }
+
+  /**
+   * Public wrapper around `issueSession` for other in-service login paths that have already
+   * authenticated the user some other way (e.g. `SsoAuthService`'s OIDC callback, mirroring how
+   * `loginWithGoogle` reuses it after Google's OAuth round-trip) and just need the exact same
+   * session/JWT issuance `login()` itself uses. Does not change `login()`'s own behavior.
+   */
+  async issueSessionForSso(
+    userId: string,
+    fullName: string,
+    tenantId: string | null,
+    role: import('@busos/contracts').MembershipRole | null,
+    branchId: string | null,
+    isSuperAdmin: boolean,
+    userAgent?: string,
+  ) {
+    return this.issueSession(userId, fullName, tenantId, role, branchId, isSuperAdmin, userAgent);
+  }
+
   private async issueSession(
     userId: string,
     fullName: string,
@@ -132,13 +213,15 @@ export class AuthService {
     role: import('@busos/contracts').MembershipRole | null,
     branchId: string | null,
     isSuperAdmin: boolean,
+    userAgent?: string,
   ) {
     const sessionId = randomUUID();
     const expiresAt = new Date(Date.now() + env.REFRESH_TOKEN_TTL_DAYS * 86_400_000);
     const { token, tokenHash } = issueRefreshToken(sessionId);
+    const now = new Date();
 
     await this.prisma.session.create({
-      data: { id: sessionId, userId, tenantId, tokenHash, expiresAt },
+      data: { id: sessionId, userId, tenantId, tokenHash, expiresAt, userAgent, lastSeenAt: now },
     });
 
     const accessToken = await this.signer.signUserToken(

@@ -1,0 +1,245 @@
+// Support Service - passenger/staff support ticketing. Standalone: it doesn't
+// call any other service, it just records tickets and their message thread.
+
+generator client {
+  provider            = "prisma-client"
+  output              = "../src/generated/prisma"
+  moduleFormat        = "esm"
+  importFileExtension = "js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum TicketCategory {
+  GENERAL
+  BOOKING
+  PAYMENT
+  VEHICLE
+  // Issue-reporting categories (customer/operator self-service tickets, PRD "issue reporting").
+  BUG
+  SERVICE_ISSUE
+  COMPLAINT
+  OTHER
+
+  @@map("ticket_category")
+}
+
+/** Who is reporting the issue the ticket records - not who is working it (that's assignedToUserId). */
+enum TicketReporterType {
+  STAFF
+  CUSTOMER
+  OPERATOR
+
+  @@map("ticket_reporter_type")
+}
+
+enum NoShowReporterType {
+  OPERATOR
+  CUSTOMER
+
+  @@map("no_show_reporter_type")
+}
+
+enum TicketStatus {
+  OPEN
+  IN_PROGRESS
+  RESOLVED
+  CLOSED
+
+  @@map("ticket_status")
+}
+
+enum TicketPriority {
+  LOW
+  MEDIUM
+  HIGH
+
+  @@map("ticket_priority")
+}
+
+enum LostPropertyStatus {
+  REPORTED
+  CLAIMED
+  DISPOSED
+
+  @@map("lost_property_status")
+}
+
+enum CallDirection {
+  INBOUND
+  OUTBOUND
+
+  @@map("call_direction")
+}
+
+model SupportTicket {
+  id       String @id @default(uuid()) @db.Uuid
+  tenantId String @map("tenant_id") @db.Uuid
+
+  subject     String
+  description String
+  category    TicketCategory @default(GENERAL)
+  status      TicketStatus   @default(OPEN)
+  priority    TicketPriority @default(MEDIUM)
+
+  /** Who raised this ticket - a staff member filing on their own behalf (default),
+   * a customer (e.g. via the guest-reporting endpoint), or staff logging an issue on
+   * behalf of an operator (driver/crew). */
+  reporterType TicketReporterType @default(STAFF) @map("reporter_type")
+
+  /** Optional booking/trip context for issue reports filed by a customer or about an operator. */
+  bookingId String? @map("booking_id") @db.Uuid
+  tripId    String? @map("trip_id") @db.Uuid
+
+  createdByUserId  String? @map("created_by_user_id") @db.Uuid
+  assignedToUserId String? @map("assigned_to_user_id") @db.Uuid
+
+  /** SLA due-by timestamp, computed at creation from priority (HIGH: +4h, MEDIUM:
+   * +24h, LOW: +72h). Nullable only for rows that predate this column; every ticket
+   * created from here on gets one. Drives GET /tickets/overdue. */
+  dueAt           DateTime? @map("due_at") @db.Timestamptz(3)
+  /** Bumped by POST /tickets/:id/escalate; 0 means never escalated. */
+  escalationLevel Int       @default(0) @map("escalation_level")
+  escalatedAt     DateTime? @map("escalated_at") @db.Timestamptz(3)
+
+  messages SupportMessage[]
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@index([tenantId, status])
+  @@map("support_tickets")
+}
+
+model SupportMessage {
+  id       String        @id @default(uuid()) @db.Uuid
+  ticketId String        @map("ticket_id") @db.Uuid
+  ticket   SupportTicket @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+
+  authorUserId String? @map("author_user_id") @db.Uuid
+  authorLabel  String  @map("author_label")
+  body         String
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@index([ticketId])
+  @@map("support_messages")
+}
+
+/**
+ * A trip/booking no-show report, filed either by the operator's own staff (a
+ * driver/conductor reporting a passenger never boarded) or by a customer (a
+ * passenger reporting the bus/driver never showed). Deliberately its own model
+ * rather than a SupportTicket subtype: it's a structured operational signal
+ * (one row per incident, queried by trip/date), not a conversation thread.
+ * No FK to trip/booking - those live in other services' databases; this
+ * service stays standalone and just records the reference id.
+ */
+model NoShowReport {
+  id       String @id @default(uuid()) @db.Uuid
+  tenantId String @map("tenant_id") @db.Uuid
+
+  tripId    String  @map("trip_id") @db.Uuid
+  bookingId String? @map("booking_id") @db.Uuid
+
+  reportedBy       NoShowReporterType @map("reported_by")
+  reportedByUserId String?            @map("reported_by_user_id") @db.Uuid
+  reason           String?
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@index([tenantId, tripId])
+  @@index([tenantId, createdAt])
+  @@map("no_show_reports")
+}
+
+/**
+ * A tenant's record for one customer (by phone and/or email), tracking
+ * communication preferences and marketing consent - the "CRM" half of
+ * customer support. Not keyed off a users-table row: most customers here
+ * are passengers who booked as guests and never had an account, so phone
+ * and/or email is the only stable identifier. Both are optional (nullable)
+ * so a profile can be created from whichever contact channel is on hand,
+ * but each is unique per tenant when present (Postgres treats multiple NULLs
+ * in a unique index as distinct, so this doesn't block multiple phone-only
+ * or email-only profiles).
+ */
+model CustomerProfile {
+  id       String @id @default(uuid()) @db.Uuid
+  tenantId String @map("tenant_id") @db.Uuid
+
+  phone String?
+  email String?
+
+  /** e.g. `{ "sms": true, "email": false, "call": true }`. Shape is intentionally
+   * loose (Json) rather than three booleans, so new channels don't need a migration. */
+  contactPreferences Json      @default("{}") @map("contact_preferences")
+  marketingConsent   Boolean   @default(false) @map("marketing_consent")
+  consentUpdatedAt   DateTime? @map("consent_updated_at") @db.Timestamptz(3)
+  /** Staff-only free text (complaint history, special handling notes, etc). Never
+   * returned to a customer-facing caller. */
+  notes String?
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@unique([tenantId, phone])
+  @@unique([tenantId, email])
+  @@index([tenantId])
+  @@map("customer_profiles")
+}
+
+/**
+ * An item found on a trip/vehicle and reported for safekeeping until claimed
+ * (or disposed, if unclaimed). No FK to trip - same standalone-service
+ * convention as NoShowReport/SupportTicket: trips live in another service's
+ * database, this just records the reference id.
+ */
+model LostPropertyReport {
+  id       String @id @default(uuid()) @db.Uuid
+  tenantId String @map("tenant_id") @db.Uuid
+
+  tripId        String? @map("trip_id") @db.Uuid
+  description   String
+  foundLocation String? @map("found_location")
+
+  status       LostPropertyStatus @default(REPORTED)
+  reporterType TicketReporterType @default(STAFF) @map("reporter_type")
+
+  reportedByUserId String? @map("reported_by_user_id") @db.Uuid
+
+  claimedByContact String?   @map("claimed_by_contact")
+  claimedAt        DateTime? @map("claimed_at") @db.Timestamptz(3)
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@index([tenantId, status])
+  @@index([tenantId, tripId])
+  @@map("lost_property_reports")
+}
+
+/**
+ * A record of one phone call with a customer (inbound or outbound), for
+ * support history/audit - not a conversation thread like SupportMessage,
+ * just a one-shot log entry, optionally linked to the ticket it concerned.
+ */
+model CallLog {
+  id       String @id @default(uuid()) @db.Uuid
+  tenantId String @map("tenant_id") @db.Uuid
+
+  customerContact String        @map("customer_contact")
+  staffUserId     String        @map("staff_user_id") @db.Uuid
+  direction       CallDirection
+  summary         String
+
+  relatedTicketId String? @map("related_ticket_id") @db.Uuid
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@index([tenantId, customerContact])
+  @@index([tenantId, relatedTicketId])
+  @@map("call_logs")
+}

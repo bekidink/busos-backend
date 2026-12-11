@@ -7,7 +7,9 @@ import {
   CloseCashierSessionDto,
   CreatePayoutDto,
   CreateSettlementDto,
-  CreateTenantInvoiceDto,
+  FinanceReconciliationQueryDto,
+  ListFinanceBookingsDto,
+  ListFinanceRefundsDto,
   MarkPayoutPaidDto,
   OpenCashierSessionDto,
 } from './finance.dto.js';
@@ -64,23 +66,6 @@ export class FinanceController {
   }
 
   @Roles('OWNER', 'ADMIN')
-  @Post('billing/invoices')
-  createTenantInvoice(@CurrentTenantId() tenantId: string, @Body() dto: CreateTenantInvoiceDto) {
-    return this.financeService.createTenantInvoice(tenantId, dto);
-  }
-
-  @Get('billing/invoices')
-  listTenantInvoices(@CurrentTenantId() tenantId: string) {
-    return this.financeService.listTenantInvoices(tenantId);
-  }
-
-  @Roles('OWNER', 'ADMIN')
-  @Patch('billing/invoices/:invoiceId/mark-paid')
-  markInvoicePaid(@CurrentTenantId() tenantId: string, @Param('invoiceId') invoiceId: string) {
-    return this.financeService.markInvoicePaid(tenantId, invoiceId);
-  }
-
-  @Roles('OWNER', 'ADMIN')
   @Get('reports/revenue')
   getRevenueReport(
     @CurrentTenantId() tenantId: string,
@@ -89,5 +74,30 @@ export class FinanceController {
     @Query('branchId') branchId?: string,
   ) {
     return this.financeService.getRevenueReport(tenantId, { branchId, from, to });
+  }
+
+  /** Filterable booking listing for finance (branch/route/date-range/passenger-name search).
+   * Bookings themselves live in booking-service's DB; this delegates to it (see PeersService). */
+  @Roles('OWNER', 'ADMIN', 'CASHIER')
+  @Get('finance/bookings')
+  listFinanceBookings(@CurrentTenantId() tenantId: string, @Query() query: ListFinanceBookingsDto) {
+    return this.financeService.listBookingsReport(tenantId, query);
+  }
+
+  /** Cross-references expected revenue (confirmed bookings, net of refunds) against what
+   * payment-service actually captured for the period, flagging a discrepancy. */
+  @Roles('OWNER', 'ADMIN')
+  @Get('finance/reconciliation')
+  getReconciliation(@CurrentTenantId() tenantId: string, @Query() query: FinanceReconciliationQueryDto) {
+    return this.financeService.getReconciliationReport(tenantId, query);
+  }
+
+  /** Cross-booking refund management view: who issued it, why, and who bears the cost
+   * (CUSTOMER/PLATFORM/TENANT), aggregated for reporting. Refund records themselves live in
+   * booking-service's DB; this delegates to it (see PeersService). */
+  @Roles('OWNER', 'ADMIN')
+  @Get('finance/refunds')
+  listFinanceRefunds(@CurrentTenantId() tenantId: string, @Query() query: ListFinanceRefundsDto) {
+    return this.financeService.listFinanceRefunds(tenantId, query);
   }
 }

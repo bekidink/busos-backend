@@ -1,0 +1,140 @@
+// Loyalty Service - customer points/rewards program and promotional-voucher codes, the kind of
+// feature most consumer booking products have. There's no single cross-service customer-account
+// id in this codebase (a passenger may book as a guest), so a LoyaltyAccount is keyed by a plain
+// customerIdentifier (phone or email) scoped to a tenant, same opaque-reference pattern other
+// new-this-session services (parcel, compliance) use for cross-service entities like bookingId.
+
+generator client {
+  provider            = "prisma-client"
+  output              = "../src/generated/prisma"
+  moduleFormat        = "esm"
+  importFileExtension = "js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+/// A customer's points wallet within a tenant. `pointsBalance` is a maintained running total -
+/// never written to directly except alongside a new LoyaltyLedgerEntry (see LoyaltyAccountService).
+model LoyaltyAccount {
+  id       String @id @default(uuid()) @db.Uuid
+  tenantId String @map("tenant_id") @db.Uuid
+
+  /// Phone or email - whatever identifies the customer at booking time. No single
+  /// cross-service customer-account id exists in this codebase.
+  customerIdentifier String @map("customer_identifier")
+
+  pointsBalance Int    @default(0) @map("points_balance")
+  tier          String @default("STANDARD")
+
+  ledgerEntries LoyaltyLedgerEntry[]
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@unique([tenantId, customerIdentifier])
+  @@map("loyalty_accounts")
+}
+
+enum LoyaltyLedgerEntryType {
+  EARNED
+  REDEEMED
+  EXPIRED
+  REVERSED
+  ADJUSTED
+
+  @@map("loyalty_ledger_entry_type")
+}
+
+/// Append-only ledger of every points movement on an account. Never updated or deleted once
+/// written - EXPIRED and REVERSED entries offset a prior entry's effect by posting a new row
+/// with the opposite sign, rather than editing the original. `offsetOfEntryId` is a nullable
+/// self-relation recording which earlier entry an EXPIRED or REVERSED row offsets: for EXPIRED,
+/// the EARNED entry whose points lapsed; for REVERSED, whatever entry is being undone. This is
+/// what makes `expire-due` idempotent (an EARNED entry with an existing offsetting row is
+/// skipped) and lets `reverse` refuse a double-reversal of the same entry.
+model LoyaltyLedgerEntry {
+  id               String         @id @default(uuid()) @db.Uuid
+  loyaltyAccountId String         @map("loyalty_account_id") @db.Uuid
+  loyaltyAccount   LoyaltyAccount @relation(fields: [loyaltyAccountId], references: [id], onDelete: Cascade)
+
+  type   LoyaltyLedgerEntryType
+  /// Positive for EARNED/ADJUSTED-credit, negative for REDEEMED/EXPIRED/REVERSED-debit.
+  points Int
+
+  /// Opaque reference to the booking service's own Booking - no cross-database foreign key.
+  bookingId String? @map("booking_id") @db.Uuid
+
+  /// Only set on an EARNED entry - when these points lapse if unused.
+  expiresAt DateTime? @map("expires_at") @db.Timestamptz(3)
+  note      String?
+
+  offsetOfEntryId   String?              @map("offset_of_entry_id") @db.Uuid
+  offsetOfEntry     LoyaltyLedgerEntry?  @relation("LedgerEntryOffset", fields: [offsetOfEntryId], references: [id])
+  offsettingEntries LoyaltyLedgerEntry[] @relation("LedgerEntryOffset")
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@index([loyaltyAccountId, createdAt])
+  @@index([loyaltyAccountId, type, expiresAt])
+  @@index([offsetOfEntryId])
+  @@map("loyalty_ledger_entries")
+}
+
+enum VoucherDiscountType {
+  PERCENT
+  FIXED_AMOUNT
+
+  @@map("voucher_discount_type")
+}
+
+enum VoucherStatus {
+  ACTIVE
+  DISABLED
+  EXPIRED
+
+  @@map("voucher_status")
+}
+
+/// A promotional discount code, staff/owner-created, redeemable by a customer at checkout.
+model Voucher {
+  id       String @id @default(uuid()) @db.Uuid
+  tenantId String @map("tenant_id") @db.Uuid
+
+  code String
+
+  discountType  VoucherDiscountType @map("discount_type")
+  /// Percent (1-100) when discountType is PERCENT, cents when FIXED_AMOUNT.
+  discountValue Int                 @map("discount_value")
+
+  maxRedemptions  Int? @map("max_redemptions")
+  redemptionCount Int  @default(0) @map("redemption_count")
+
+  expiresAt DateTime?     @map("expires_at") @db.Timestamptz(3)
+  status    VoucherStatus @default(ACTIVE)
+
+  redemptions VoucherRedemption[]
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@unique([tenantId, code])
+  @@map("vouchers")
+}
+
+/// One row per successful voucher redemption - an audit trail distinct from the counter
+/// (`Voucher.redemptionCount`) so individual uses can be traced to a booking/customer.
+model VoucherRedemption {
+  id        String  @id @default(uuid()) @db.Uuid
+  voucherId String  @map("voucher_id") @db.Uuid
+  voucher   Voucher @relation(fields: [voucherId], references: [id], onDelete: Cascade)
+
+  /// Opaque reference to the booking service's own Booking - no cross-database foreign key.
+  bookingId          String? @map("booking_id") @db.Uuid
+  customerIdentifier String? @map("customer_identifier")
+
+  redeemedAt DateTime @default(now()) @map("redeemed_at") @db.Timestamptz(3)
+
+  @@index([voucherId])
+  @@map("voucher_redemptions")
+}

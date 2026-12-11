@@ -1,0 +1,178 @@
+// Compliance Service - the platform's immutable audit trail (PRD Section 18
+// gap: "no immutable audit log exists yet anywhere"). It mostly consumes the
+// shared event stream every other service already publishes to, and writes
+// one append-only row per event. The one exception is emergency incidents
+// (SOS/incident reporting, below): compliance originates those itself, and a
+// HIGH/CRITICAL one is recorded into the same audit trail and published back
+// onto the shared stream via the same envelope/outbox-free publish helper any
+// other producer uses - see EmergencyIncidentService.
+
+generator client {
+  provider            = "prisma-client"
+  output              = "../src/generated/prisma"
+  moduleFormat        = "esm"
+  importFileExtension = "js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+/// Inbox for idempotent event consumption.
+model ProcessedEvent {
+  eventId     String   @id @map("event_id") @db.Uuid
+  eventType   String   @map("event_type")
+  processedAt DateTime @default(now()) @map("processed_at") @db.Timestamptz(3)
+
+  @@map("processed_events")
+}
+
+/// One row per domain event ever observed on the stream. Never updated or
+/// deleted by application code - that immutability is the whole point.
+model AuditLogEntry {
+  id          String   @id @map("id") @db.Uuid
+  tenantId    String?  @map("tenant_id") @db.Uuid
+  eventType   String   @map("event_type")
+  producer    String
+  aggregateId String   @map("aggregate_id")
+  occurredAt  DateTime @map("occurred_at") @db.Timestamptz(3)
+  payload     Json
+  recordedAt  DateTime @default(now()) @map("recorded_at") @db.Timestamptz(3)
+
+  @@index([tenantId, occurredAt])
+  @@index([eventType])
+  @@map("audit_log_entries")
+}
+
+enum EmergencyIncidentSeverity {
+  LOW
+  MEDIUM
+  HIGH
+  CRITICAL
+
+  @@map("emergency_incident_severity")
+}
+
+enum EmergencyIncidentCategory {
+  ACCIDENT
+  MEDICAL
+  MECHANICAL_FAILURE
+  SECURITY
+  OTHER
+
+  @@map("emergency_incident_category")
+}
+
+enum EmergencyIncidentStatus {
+  REPORTED
+  ACKNOWLEDGED
+  IN_PROGRESS
+  RESOLVED
+
+  @@map("emergency_incident_status")
+}
+
+/** Who filed the report - a staff member (driver/conductor/dispatcher etc.) or a passenger
+ * using a guest (tenant-scoped, no staff membership) token, the same trust boundary as
+ * support's no-show reports and guest tickets. */
+enum EmergencyIncidentReporterType {
+  STAFF
+  GUEST
+
+  @@map("emergency_incident_reporter_type")
+}
+
+/// Incident/SOS report tied to a trip and/or vehicle. Standalone, like NoShowReport: no FK to
+/// trip/vehicle (those live in other services' databases), just the reference id. A HIGH or
+/// CRITICAL severity incident is additionally recorded into AuditLogEntry and published onto
+/// the shared event stream on creation - see EmergencyIncidentService.
+model EmergencyIncident {
+  id       String @id @default(uuid()) @db.Uuid
+  tenantId String @map("tenant_id") @db.Uuid
+
+  tripId    String? @map("trip_id") @db.Uuid
+  vehicleId String? @map("vehicle_id") @db.Uuid
+
+  reporterType     EmergencyIncidentReporterType @default(STAFF) @map("reporter_type")
+  /** Null for a guest-filed report (a guest token's subject isn't a real users-table row) and
+   * may also be null for a staff report where the caller chooses not to attribute it. */
+  reportedByUserId String?                       @map("reported_by_user_id") @db.Uuid
+
+  severity    EmergencyIncidentSeverity @default(MEDIUM)
+  category    EmergencyIncidentCategory @default(OTHER)
+  description String
+  /** Free-text location (e.g. a landmark/address the reporter gives, or a formatted
+   * "lat,lng" from a mobile client's GPS) - kept as text rather than separate lat/lng
+   * columns since this service has no mapping/geo features to act on structured coordinates. */
+  location    String?
+
+  status EmergencyIncidentStatus @default(REPORTED)
+
+  createdAt       DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  acknowledgedAt  DateTime? @map("acknowledged_at") @db.Timestamptz(3)
+  resolvedAt      DateTime? @map("resolved_at") @db.Timestamptz(3)
+  resolutionNotes String?   @map("resolution_notes")
+
+  @@index([tenantId, status])
+  @@index([tenantId, createdAt])
+  @@index([tenantId, tripId])
+  @@map("emergency_incidents")
+
+  claims InsuranceClaim[]
+}
+
+enum InsuranceClaimLiabilityReviewStatus {
+  PENDING
+  UNDER_REVIEW
+  LIABLE
+  NOT_LIABLE
+
+  @@map("insurance_claim_liability_review_status")
+}
+
+enum InsuranceClaimCompensationStatus {
+  NONE
+  OFFERED
+  PAID
+
+  @@map("insurance_claim_compensation_status")
+}
+
+/// Insurer claim reference, liability-review workflow, passenger-compensation tracking and a
+/// legal-hold flag - distinct from EmergencyIncident (operational SOS/incident reporting): a
+/// claim may optionally originate from an incident (incidentId, a real FK since both models
+/// live in this same service/schema) but isn't identical to one - not every incident becomes a
+/// claim, and a claim can exist without one (e.g. a third-party liability claim filed directly
+/// with the insurer). While legalHold is true, every status/resolution-changing PATCH is
+/// refused with 409 - see InsuranceClaimService.
+model InsuranceClaim {
+  id       String @id @default(uuid()) @db.Uuid
+  tenantId String @map("tenant_id") @db.Uuid
+
+  incidentId String?            @map("incident_id") @db.Uuid
+  incident   EmergencyIncident? @relation(fields: [incidentId], references: [id])
+
+  insurerName           String? @map("insurer_name")
+  insurerClaimReference String? @map("insurer_claim_reference")
+
+  liabilityReviewStatus InsuranceClaimLiabilityReviewStatus @default(PENDING) @map("liability_review_status")
+
+  compensationAmountCents Int?                              @map("compensation_amount_cents")
+  compensationStatus      InsuranceClaimCompensationStatus  @default(NONE) @map("compensation_status")
+
+  /** Freezes the claim against status/resolution changes - e.g. active litigation or a
+   * regulator inquiry - mirrors the "can't modify while under legal hold" pattern used
+   * elsewhere this session (file-storage), implemented independently here. */
+  legalHold Boolean @default(false) @map("legal_hold")
+
+  resolution String?   @map("resolution")
+  resolvedAt DateTime? @map("resolved_at") @db.Timestamptz(3)
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@index([tenantId, liabilityReviewStatus])
+  @@index([tenantId, compensationStatus])
+  @@index([incidentId])
+  @@map("insurance_claims")
+}

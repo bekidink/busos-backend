@@ -1,0 +1,190 @@
+// Parcel Service - small-package shipments riding on a scheduled trip's own
+// capacity (common for Ethiopian intercity operators). Standalone from
+// Booking/Inventory - a parcel doesn't occupy a passenger seat, so it never
+// touches seat inventory, only validates that the trip itself exists and is
+// still open.
+
+generator client {
+  provider            = "prisma-client"
+  output              = "../src/generated/prisma"
+  moduleFormat        = "esm"
+  importFileExtension = "js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum ParcelStatus {
+  BOOKED
+  IN_TRANSIT
+  DELIVERED
+  CANCELLED
+
+  @@map("parcel_status")
+}
+
+/// Outcome of a staff check of a parcel's declared contents against the operator's
+/// restricted/prohibited-items policy. NOT_CHECKED is the default until staff act
+/// on it. FLAGGED deliberately does NOT force a ParcelStatus transition: the
+/// existing status enum has no hold-equivalent value (BOOKED/IN_TRANSIT/DELIVERED/
+/// CANCELLED), and CANCELLED is final/irreversible (see TRANSITIONS in
+/// ParcelService) which a flag-for-review shouldn't be. FLAGGED is instead its own
+/// visible axis, filterable in listings - see ParcelService.setRestrictedItemCheck.
+enum RestrictedItemCheckStatus {
+  NOT_CHECKED
+  PASSED
+  FLAGGED
+
+  @@map("restricted_item_check_status")
+}
+
+model Parcel {
+  id       String @id @default(uuid()) @db.Uuid
+  tenantId String @map("tenant_id") @db.Uuid
+  /// Opaque reference to the scheduling service's own Trip - no cross-database foreign key.
+  tripId   String @map("trip_id") @db.Uuid
+
+  trackingCode String @unique @map("tracking_code")
+
+  senderName    String @map("sender_name")
+  senderPhone   String @map("sender_phone")
+  receiverName  String @map("receiver_name")
+  receiverPhone String @map("receiver_phone")
+  fromStopId    String @map("from_stop_id") @db.Uuid
+  toStopId      String @map("to_stop_id") @db.Uuid
+
+  weightKg           Float        @map("weight_kg")
+  declaredValueCents Int          @default(0) @map("declared_value_cents")
+  feeCents           Int          @map("fee_cents")
+  status             ParcelStatus @default(BOOKED)
+
+  /// What the sender declared is inside, free text - captured alongside (not instead
+  /// of) the restricted-item check below, which records staff's own verification.
+  declaredContents        String?                   @map("declared_contents")
+  restrictedItemCheck     RestrictedItemCheckStatus @default(NOT_CHECKED) @map("restricted_item_check")
+  restrictedItemCheckNote String?                   @map("restricted_item_check_note")
+
+  bookedByUserId String?   @map("booked_by_user_id") @db.Uuid
+  deliveredAt    DateTime? @map("delivered_at") @db.Timestamptz(3)
+
+  custodyEvents ParcelCustodyEvent[]
+  claims        ParcelClaim[]
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@index([tenantId, tripId])
+  @@map("parcels")
+}
+
+enum ParcelCustodyEventType {
+  PICKED_UP
+  HANDED_OFF
+  LOADED
+  UNLOADED
+  DELIVERED
+  RETURNED
+
+  @@map("parcel_custody_event_type")
+}
+
+/// Append-only custody/handover log for a Parcel - one row per physical handover
+/// (pickup from sender, handoff between staff, load/unload off the trip, final
+/// delivery or return). Rows are never updated or deleted once written; a real
+/// FK to Parcel (same database, unlike the opaque trip/booking references above).
+model ParcelCustodyEvent {
+  id       String @id @default(uuid()) @db.Uuid
+  parcelId String @map("parcel_id") @db.Uuid
+  parcel   Parcel @relation(fields: [parcelId], references: [id], onDelete: Cascade)
+
+  handledByUserId String                 @map("handled_by_user_id") @db.Uuid
+  location        String?
+  eventType       ParcelCustodyEventType @map("event_type")
+  occurredAt      DateTime               @default(now()) @map("occurred_at") @db.Timestamptz(3)
+  notes           String?
+
+  @@index([parcelId, occurredAt])
+  @@map("parcel_custody_events")
+}
+
+enum ParcelClaimReason {
+  LOST
+  DAMAGED
+  DELAYED
+
+  @@map("parcel_claim_reason")
+}
+
+enum ParcelClaimStatus {
+  OPEN
+  UNDER_REVIEW
+  APPROVED
+  REJECTED
+  SETTLED
+
+  @@map("parcel_claim_status")
+}
+
+/// A claim (lost/damaged/delayed) filed against a Parcel, through staff decision
+/// and settlement. The claimant need not hold any account - same guest-submittable
+/// pattern as SupportTicket's guest endpoint / Booking's review endpoint: knowledge
+/// of the parcel (tracking code handed back at booking time) stands in for ownership.
+model ParcelClaim {
+  id       String @id @default(uuid()) @db.Uuid
+  parcelId String @map("parcel_id") @db.Uuid
+  parcel   Parcel @relation(fields: [parcelId], references: [id], onDelete: Cascade)
+
+  claimantContact String            @map("claimant_contact")
+  reason          ParcelClaimReason
+  description     String
+  status          ParcelClaimStatus @default(OPEN)
+
+  settlementAmountCents Int? @map("settlement_amount_cents")
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@index([parcelId])
+  @@index([status])
+  @@map("parcel_claims")
+}
+
+enum BaggageStatus {
+  CHECKED_IN
+  LOADED
+  UNLOADED
+  CLAIMED
+  LOST
+
+  @@map("baggage_status")
+}
+
+/// Passenger checked-baggage tracking - a status log for bags checked in against a booking/trip,
+/// distinct from the Parcel model above (freight/cargo shipments). No cross-database foreign keys:
+/// bookingId and tripId are opaque references into Booking/Scheduling, stored and returned as-is.
+model Baggage {
+  id       String @id @default(uuid()) @db.Uuid
+  tenantId String @map("tenant_id") @db.Uuid
+
+  /// Opaque reference to the booking service's own Booking - no cross-database foreign key.
+  bookingId String @map("booking_id") @db.Uuid
+  /// Opaque reference to the scheduling service's own Trip - no cross-database foreign key.
+  tripId    String @map("trip_id") @db.Uuid
+
+  tagNumber String @map("tag_number")
+
+  weightKg Float? @map("weight_kg")
+
+  status BaggageStatus @default(CHECKED_IN)
+
+  checkedInByUserId String? @map("checked_in_by_user_id") @db.Uuid
+
+  createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  statusUpdatedAt DateTime @default(now()) @map("status_updated_at") @db.Timestamptz(3)
+
+  @@unique([tenantId, tagNumber])
+  @@index([tenantId, bookingId])
+  @@index([tenantId, tripId])
+  @@map("baggage")
+}
